@@ -1,14 +1,15 @@
 """Forgot password: a short code, sent through LINE or email (docs-and-plan#321).
 
 Asking for a code always gets the same answer, whether or not the account
-exists, and the work happens after that answer has gone out, so the time it
-takes says nothing either. The person types the code with a new password; the
+exists, and always takes at least MIN_ANSWER_SECONDS, so the time it takes
+says nothing either. The person types the code with a new password; the
 code works once, for a few minutes, and is guessable only a few times.
 
 Whoever has neither a LINE link nor an email gets nothing: an admin resets
 their password by hand (src/admin/service.py).
 """
 
+import asyncio
 import logging
 from dataclasses import dataclass
 from datetime import timedelta
@@ -30,6 +31,10 @@ MAX_WRONG_TRIES = 5
 # Codes one account can ask for in an hour; more are quietly ignored.
 MAX_CODES_PER_HOUR = 3
 _HOUR = timedelta(hours=1)
+# The answer to "forgot password" waits at least this long whether or not a
+# code went out: emailing or pushing a code takes a moment, an unknown login
+# takes none, and the difference would tell who has an account.
+MIN_ANSWER_SECONDS = 3.0
 
 NEUTRAL_MESSAGE = (
     "ถ้ามีบัญชีนี้ เราจะส่งรหัสให้ทาง LINE หรืออีเมลที่ผูกไว้ หากไม่ได้รับรหัสภายในไม่กี่นาที ให้ติดต่อผู้ดูแลเพื่อขอรีเซ็ตรหัสผ่าน"
@@ -119,8 +124,8 @@ async def deliver(delivery: Delivery) -> None:
 
 
 async def send_code(login: str) -> None:
-    """The whole "forgot password" request, run after the answer was sent, with
-    its own session. Never raises: nobody is left to hear about it.
+    """Make and send a code, with its own session. Never raises: the answer is
+    the same whatever happens here.
     """
     try:
         async with async_session_maker() as session:
@@ -155,3 +160,17 @@ async def confirm(session: Session, login: str, code: str, new_password: str) ->
     # Raised after the transaction closed, so a wrong try is still counted.
     if not accepted:
         raise InvalidResetCode()
+
+
+async def answer_request(login: str) -> None:
+    """The "forgot password" request, done before answering. Not a background
+    task: on Vercel a function is frozen as soon as it answers, so work left
+    for afterwards may never run (AGENTS.md; the diary card hit this, 0abd9d0).
+    Always takes at least MIN_ANSWER_SECONDS.
+    """
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    await send_code(login)
+    remaining = MIN_ANSWER_SECONDS - (loop.time() - started)
+    if remaining > 0:
+        await asyncio.sleep(remaining)

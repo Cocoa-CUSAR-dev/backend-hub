@@ -3,6 +3,7 @@
 LINE and the mail server are replaced by an outbox the tests read the code from.
 """
 
+import asyncio
 import logging
 import re
 import uuid
@@ -53,6 +54,12 @@ def outbox(monkeypatch: pytest.MonkeyPatch) -> Outbox:
     monkeypatch.setattr(settings, "SMTP_HOST", "smtp.example.com")
     monkeypatch.setattr(settings, "MAIL_FROM", "no-reply@example.com")
     return box
+
+
+@pytest.fixture(autouse=True)
+def no_answer_floor(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Most tests don't care how long the answer takes."""
+    monkeypatch.setattr(password_reset, "MIN_ANSWER_SECONDS", 0)
 
 
 @pytest.fixture
@@ -120,6 +127,31 @@ async def test_a_known_and_an_unknown_account_get_the_same_answer(
     assert known.status_code == unknown.status_code == 202
     assert known.json() == unknown.json() == {"message": password_reset.NEUTRAL_MESSAGE}
     assert [to for to, _ in outbox.line] == ["U-farmer-1"]
+
+
+async def test_the_code_is_sent_before_the_answer_and_both_answers_take_the_floor(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    outbox: Outbox,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Not a background task (Vercel freezes a function once it answers), and
+    # a known account must not answer slower or faster than an unknown one.
+    monkeypatch.setattr(password_reset, "MIN_ANSWER_SECONDS", 0.3)
+    await _seed(db_session, "0811111112", line="U-farmer-2")
+    loop = asyncio.get_running_loop()
+
+    started = loop.time()
+    await _ask(client, "0811111112")
+    known_took = loop.time() - started
+    assert [to for to, _ in outbox.line] == ["U-farmer-2"]  # already sent
+
+    started = loop.time()
+    await _ask(client, "0899999998")
+    unknown_took = loop.time() - started
+
+    assert known_took >= 0.3
+    assert unknown_took >= 0.3
 
 
 async def test_the_code_comes_through_line_and_resets_the_password_everywhere(
@@ -235,9 +267,10 @@ async def test_an_expired_code_is_refused(
 ) -> None:
     await _seed(db_session, "0811111111", line="U-farmer-1")
     await _ask(client, "0811111111")
-    late: Callable[[], datetime] = lambda: utc_now_naive() + timedelta(  # noqa: E731
-        seconds=settings.RESET_CODE_TTL_SECONDS + 60
-    )
+
+    def late() -> datetime:
+        return utc_now_naive() + timedelta(seconds=settings.RESET_CODE_TTL_SECONDS + 60)
+
     monkeypatch.setattr(password_reset, "utc_now_naive", late)
 
     response = await _confirm(client, "0811111111", outbox.last_code())

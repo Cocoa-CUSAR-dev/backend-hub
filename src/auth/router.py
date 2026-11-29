@@ -1,4 +1,4 @@
-from fastapi import APIRouter, BackgroundTasks, status
+from fastapi import APIRouter, status
 
 from src.auth import password_reset, service
 from src.auth.dependencies import CurrentActor, SessionDep
@@ -62,8 +62,8 @@ async def reset_password(
     status_code=status.HTTP_202_ACCEPTED,
     summary="Ask for a code to reset a forgotten password (sent by LINE or email)",
 )
-async def forgot_password(body: ForgotPasswordIn, background: BackgroundTasks) -> ForgotPasswordOut:
-    background.add_task(password_reset.send_code, body.login)
+async def forgot_password(body: ForgotPasswordIn) -> ForgotPasswordOut:
+    await password_reset.answer_request(body.login)
     return ForgotPasswordOut(message=password_reset.NEUTRAL_MESSAGE)
 
 
