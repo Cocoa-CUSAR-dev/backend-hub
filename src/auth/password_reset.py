@@ -78,6 +78,9 @@ async def request_code(session: Session, login: str) -> Delivery | None:
         return None
     now = utc_now_naive()
     async with transaction(session):
+        # Without the lock, requests at the same moment all see the same count
+        # and each make a code, past MAX_CODES_PER_HOUR.
+        await db.auth.lock_account_for_reset(session, user.user_id)
         if await db.auth.count_reset_codes_since(session, user.user_id, now - _HOUR) >= (
             MAX_CODES_PER_HOUR
         ):

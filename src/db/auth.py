@@ -181,6 +181,15 @@ async def set_temporary_password(session: AsyncSession, user_id: UUID, password_
 # ---- forgot-password codes ---------------------------------------------------
 
 
+async def lock_account_for_reset(session: AsyncSession, user_id: UUID) -> None:
+    """Hold this account's row until the transaction ends, so parallel
+    "forgot password" requests count its codes one at a time."""
+    await session.execute(
+        text("SELECT user_id FROM auth.user_account WHERE user_id = :u FOR UPDATE"),
+        {"u": user_id},
+    )
+
+
 async def insert_reset_code(
     session: AsyncSession,
     user_id: UUID,

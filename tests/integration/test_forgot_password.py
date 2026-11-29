@@ -326,6 +326,19 @@ async def test_an_account_can_ask_for_only_so_many_codes_an_hour(
     assert len(outbox.line) == password_reset.MAX_CODES_PER_HOUR
 
 
+async def test_parallel_requests_still_get_only_so_many_codes_an_hour(
+    client: AsyncClient, db_session: AsyncSession, outbox: Outbox
+) -> None:
+    await _seed(db_session, "0811111113", line="U-farmer-3")
+
+    answers = await asyncio.gather(
+        *(_ask(client, "0811111113") for _ in range(password_reset.MAX_CODES_PER_HOUR * 3))
+    )
+
+    assert {a.status_code for a in answers} == {202}
+    assert len(outbox.line) == password_reset.MAX_CODES_PER_HOUR
+
+
 async def test_a_weak_new_password_is_refused_without_using_up_the_code(
     client: AsyncClient, db_session: AsyncSession, outbox: Outbox
 ) -> None:
