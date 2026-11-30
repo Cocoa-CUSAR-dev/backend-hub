@@ -212,7 +212,8 @@ def _field(
         input_type=question.input_type or "VARCHAR",
         value=coercion.display(stored),
         source=source,
-        editable=coercion.is_editable(question.input_type),
+        # A multi-choice answer (a list) can't be corrected yet: one pick only.
+        editable=coercion.is_editable(question.input_type) and not isinstance(stored, list),
         value_label=_label_of(labels, question.field_name, stored),
     )
 
@@ -289,6 +290,55 @@ async def one_response(
 # ---- a correction -------------------------------------------------------------------
 
 
+def _refuse(message: str) -> Invalid:
+    return Invalid(message, fields={"value": message})
+
+
+async def _choice_correction(
+    session: Session, field_name: str, raw: str, answer: dict[str, Any]
+) -> tuple[str, dict[str, Any]]:
+    """The new id for a choice field, and the dependent answers it orphans
+    (field -> old value), which the caller clears (docs-and-plan#347).
+
+    The id must be one of the field's choices. A dependent field's pick (a
+    plot) must belong to the parent already answered (the farm). Changing a
+    parent clears a dependent answer that no longer belongs to it, rather
+    than refusing: otherwise moving an answer to another farm and plot could
+    never be done, one field at a time."""
+    if isinstance(answer.get(field_name), list):
+        raise _refuse("A multi-choice answer can't be corrected here yet")
+    choice_id = raw.strip()
+    if not choice_id:
+        raise _refuse("Corrected value must not be blank")
+    try:
+        choice, dependency = await detail.find_choice(session, field_name, choice_id)
+    except LookupError:
+        raise _refuse("This question has no list of choices to pick from") from None
+    if choice is None:
+        raise _refuse("Pick one of this question's choices")
+    parent_answer = answer.get(dependency.parent_field) if dependency else None
+    if (
+        dependency is not None
+        and parent_answer not in (None, "")
+        and choice.parent_id is not None
+        and choice.parent_id != str(parent_answer)
+    ):
+        raise _refuse(f"That choice doesn't belong to the {dependency.parent_field} in this answer")
+
+    orphaned: dict[str, Any] = {}
+    for child in await detail.children_of(session, field_name):
+        old = answer.get(child.child_field)
+        if old in (None, "") or isinstance(old, list):
+            continue
+        try:
+            child_choice, _ = await detail.find_choice(session, child.child_field, str(old))
+        except LookupError:
+            continue
+        if child_choice is None or child_choice.parent_id != choice_id:
+            orphaned[child.child_field] = old
+    return choice_id, orphaned
+
+
 async def correct(
     session: Session,
     actor: Actor,
@@ -324,8 +374,18 @@ async def correct(
             message = "This response has no answer data to correct"
             raise Invalid(message, fields={"value": message})
         old = found.answer.get(field_name)
-        new = coercion.coerce(question.input_type or "VARCHAR", body.value, old)
-        await db.tasks.set_answer(session, response_id, {**found.answer, field_name: new})
+        orphaned: dict[str, Any] = {}
+        if coercion.is_choice(question.input_type):
+            new: Any
+            new, orphaned = await _choice_correction(session, field_name, body.value, found.answer)
+        else:
+            new = coercion.coerce(question.input_type or "VARCHAR", body.value, old)
+        cleared = dict.fromkeys(orphaned)
+        await db.tasks.set_answer(
+            session, response_id, {**found.answer, field_name: new, **cleared}
+        )
+        now = clock.utc_now_naive()
+        reason = body.reason if body.reason and body.reason.strip() else None
         await db.tasks.log_correction(
             session,
             response_id=response_id,
@@ -333,9 +393,25 @@ async def correct(
             old_value=coercion.display(old),
             new_value=coercion.display(new),
             corrected_by=actor.user_id,
-            reason=body.reason if body.reason and body.reason.strip() else None,
-            corrected_at=clock.utc_now_naive(),
+            reason=reason,
+            corrected_at=now,
         )
+        # Each cleared dependent answer gets its own audit row, saying why.
+        for child, child_old in orphaned.items():
+            await db.tasks.log_correction(
+                session,
+                response_id=response_id,
+                field_name=child,
+                old_value=coercion.display(child_old),
+                new_value=None,
+                corrected_by=actor.user_id,
+                reason=f"cleared: {field_name} changed, and it isn't one of its choices",
+                corrected_at=now,
+            )
     sources = await _sources(session, form.task_id, [found], all_questions)
-    # Only non-choice fields can be corrected (coercion.EDITABLE_TYPES), so no labels.
-    return _field(question, new, sources.get(response_id, {}).get(field_name), {})
+    labels: Labels = {}
+    if coercion.is_choice(question.input_type):
+        name = await detail.ref_label(session, field_name, str(new))
+        if name is not None:
+            labels[(field_name, str(new))] = name
+    return _field(question, new, sources.get(response_id, {}).get(field_name), labels)

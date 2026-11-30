@@ -87,6 +87,23 @@ async def _choices_for(
     )
 
 
+async def find_choice(
+    session: Session, field_name: str, choice_id: str
+) -> tuple[Choice | None, FieldDependencyRow | None]:
+    """One of a field's choices by id (with its parent id when the field depends
+    on another), and that dependency; (None, ...) when the id isn't a choice.
+    Raises LookupError when the field has no choice list at all."""
+    dependency = (await registry.dependencies(session)).get(field_name)
+    choices = await _choices_for(session, field_name, dependency)
+    return next((c for c in choices if c.id == choice_id), None), dependency
+
+
+async def children_of(session: Session, field_name: str) -> list[FieldDependencyRow]:
+    """The fields whose choices are filtered by this one (farm_id -> plot_id)."""
+    deps = await registry.dependencies(session)
+    return [d for d in deps.values() if d.parent_field == field_name]
+
+
 async def ref_label(session: Session, field_name: str, value: str) -> str | None:
     """The name an OPTION answer stands for (a farm id -> its farm name), from
     the same ref table its choices come from; None when it can't be found.
