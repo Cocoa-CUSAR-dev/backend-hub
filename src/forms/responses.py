@@ -25,7 +25,7 @@ from src.database import Session, transaction
 from src.db.forms import FormQuestion, TaskForm
 from src.db.tasks import TaskResponse
 from src.exceptions import Forbidden, FormNotFound, Invalid, ResponseNotFound
-from src.forms import coercion
+from src.forms import coercion, detail
 from src.forms.schemas import (
     AnswerOut,
     CorrectionIn,
@@ -69,6 +69,57 @@ async def _names(session: Session, user_ids: list[UUID]) -> dict[UUID, str]:
     return names
 
 
+# ---- the names behind choice answers (docs-and-plan#346) ----------------------------
+
+Labels = dict[tuple[str, str], str]
+
+
+def _is_choice(input_type: str | None) -> bool:
+    return (input_type or "").upper() == "OPTION"
+
+
+def _ids(stored: Any) -> list[str]:
+    """The choice ids in one stored answer: one, or several for a multi-choice."""
+    if isinstance(stored, list):
+        return [str(v) for v in stored if v is not None and not isinstance(v, dict | list)]
+    if stored is None or isinstance(stored, dict):
+        return []
+    return [str(stored)]
+
+
+async def _labels(
+    session: Session, questions: list[FormQuestion], responses: list[TaskResponse]
+) -> Labels:
+    """(field, stored id) -> its choice's name, for every choice answer on the
+    page. Each distinct id is looked up once, not once per row."""
+    fields = {q.field_name for q in questions if q.field_name and _is_choice(q.input_type)}
+    wanted = {
+        (field, choice_id)
+        for r in responses
+        if isinstance(r.answer, dict)
+        for field in fields
+        for choice_id in _ids(r.answer.get(field))
+    }
+    found: Labels = {}
+    for field, choice_id in sorted(wanted):
+        name = await detail.ref_label(session, field, choice_id)
+        if name is not None and name != choice_id:
+            found[(field, choice_id)] = name
+    return found
+
+
+def _label_of(labels: Labels, field: str | None, stored: Any) -> str | None:
+    """The name(s) for one stored answer, comma-joined for a multi-choice; None
+    unless every id in it has a name."""
+    ids = _ids(stored)
+    if field is None or not ids:
+        return None
+    names = [labels.get((field, i)) for i in ids]
+    if any(n is None for n in names):
+        return None
+    return ", ".join(n for n in names if n is not None)
+
+
 # ---- one row per question -----------------------------------------------------------
 
 
@@ -85,14 +136,18 @@ async def answers_by_question(
     # One row per field, in question order; a field asked twice keeps its
     # first place and its last label, as Kotlin's map did.
     labels: dict[str | None, str] = {}
-    for q in await db.forms.form_questions(session, form_id):
+    questions = await db.forms.form_questions(session, form_id)
+    for q in questions:
         labels[q.field_name] = q.label or q.field_name or ""
+    choices = await _labels(session, questions, responses)
     return [
         QuestionAnswersOut(
             question_title=label,
             answers=[
                 AnswerOut(
-                    full_name=names.get(r.user_id, ""), answer=coercion.as_text(r.answer[field])
+                    full_name=names.get(r.user_id, ""),
+                    answer=coercion.as_text(r.answer[field]),
+                    answer_label=_label_of(choices, field, r.answer[field]),
                 )
                 for r in responses
                 if field is not None
@@ -148,7 +203,9 @@ async def _sources(
     }
 
 
-def _field(question: FormQuestion, stored: Any, source: str | None) -> ReviewFieldOut:
+def _field(
+    question: FormQuestion, stored: Any, source: str | None, labels: Labels
+) -> ReviewFieldOut:
     return ReviewFieldOut(
         field_name=question.field_name or "",
         label=question.label or "",
@@ -156,6 +213,7 @@ def _field(question: FormQuestion, stored: Any, source: str | None) -> ReviewFie
         value=coercion.display(stored),
         source=source,
         editable=coercion.is_editable(question.input_type),
+        value_label=_label_of(labels, question.field_name, stored),
     )
 
 
@@ -185,6 +243,7 @@ async def review(
     questions = _review_questions(all_questions)
     sources = await _sources(session, form.task_id, responses, all_questions)
     names = await _names(session, list({r.user_id for r in responses}))
+    choices = await _labels(session, questions, responses)
     return [
         SubmissionOut(
             response_id=r.response_id,
@@ -195,6 +254,7 @@ async def review(
                     q,
                     r.answer.get(q.field_name) if isinstance(r.answer, dict) else None,
                     sources.get(r.response_id, {}).get(q.field_name or ""),
+                    choices,
                 )
                 for q in questions
             ],
@@ -277,4 +337,5 @@ async def correct(
             corrected_at=clock.utc_now_naive(),
         )
     sources = await _sources(session, form.task_id, [found], all_questions)
-    return _field(question, new, sources.get(response_id, {}).get(field_name))
+    # Only non-choice fields can be corrected (coercion.EDITABLE_TYPES), so no labels.
+    return _field(question, new, sources.get(response_id, {}).get(field_name), {})

@@ -201,6 +201,58 @@ async def test_review_says_where_the_chatbot_got_each_value(
     assert [r.response_id for r in only_ai] == [world.responses["farmer"]]
 
 
+# ---- the names behind choice answers (docs-and-plan#346) ------------------------------
+
+
+async def test_choice_answers_carry_their_names_and_keep_their_ids(
+    db_session: AsyncSession,  # noqa: F811
+) -> None:
+    s = db_session
+    task = await insert(s, "form.task", title="จดกิจกรรม")
+    form = await insert(s, "form.task_form", task_id=task, handler="farm_activity", version=1)
+    section = await insert(s, "form.section", form_id=form, title="a", sort_order=0)
+    for field, kind, order in (
+        ("farm_activity_type_id", "OPTION", 0),
+        ("description", "VARCHAR", 1),
+    ):
+        await insert(
+            s, "form.question", section_id=section, field_name=field, label=field,
+            input_type=kind, sort_order=order,
+        )  # fmt: skip
+    fertilize = await insert(s, "ref.farm_activity_type_constant", farm_activity_type_name="ใส่ปุ๋ย")
+    prune = await insert(s, "ref.farm_activity_type_constant", farm_activity_type_name="ตัดแต่งกิ่ง")
+    assert task and form and fertilize and prune
+    w = World(form, task, {}, uuid4(), uuid4(), uuid4(), {})
+    one = await _user(s, "one")
+    many = await _user(s, "many")
+    gone = await _user(s, "gone")
+    await _response(s, w, one, datetime(2026, 11, 1), {"farm_activity_type_id": str(fertilize),
+                                                      "description": str(prune)})  # fmt: skip
+    await _response(s, w, many, datetime(2026, 11, 2),
+                    {"farm_activity_type_id": [str(fertilize), str(prune)]})  # fmt: skip
+    await _response(s, w, gone, datetime(2026, 11, 3), {"farm_activity_type_id": str(uuid4())})
+
+    rows = await responses.answers_by_question(s, _actor(), form)
+    by_field = {r.question_title: r.answers for r in rows}
+    labels = {(a.answer, a.answer_label) for a in by_field["farm_activity_type_id"]}
+    # One choice: its name, the id kept. A multi-choice's `answer` is "" (as
+    # Jackson's asText), but its names are joined. An id with no choice
+    # behind it (deleted since) has no label, so the id still shows.
+    assert (str(fertilize), "ใส่ปุ๋ย") in labels
+    assert ("", "ใส่ปุ๋ย, ตัดแต่งกิ่ง") in labels
+    assert any(label is None and answer not in ("", str(fertilize)) for answer, label in labels)
+    # A text question is never looked up, even when its text happens to be an id.
+    assert [a.answer_label for a in by_field["description"]] == [None]
+
+    review = await responses.review(s, _actor(), form)
+    fields = {r.submitter.split("-")[0]: {f.field_name: f for f in r.fields} for r in review}
+    choice = fields["one"]["farm_activity_type_id"]
+    assert (choice.value, choice.value_label) == (str(fertilize), "ใส่ปุ๋ย")
+    assert fields["many"]["farm_activity_type_id"].value_label == "ใส่ปุ๋ย, ตัดแต่งกิ่ง"
+    assert fields["gone"]["farm_activity_type_id"].value_label is None
+    assert fields["one"]["description"].value_label is None
+
+
 # ---- one answer ---------------------------------------------------------------------
 
 
