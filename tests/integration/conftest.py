@@ -30,6 +30,7 @@ _CLEANUP_TABLES = (
     "auth.refresh_token",
     "auth.sso_used_token",
     "auth.password_reset_code",
+    "auth.failed_attempt",
     "agriculture.farmer",
     "processing.processor",
     "processing.hub_collector",

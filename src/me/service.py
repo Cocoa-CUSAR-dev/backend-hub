@@ -13,6 +13,7 @@ from uuid import UUID
 
 from src import db
 from src.actor import Actor, require
+from src.auth import attempts
 from src.auth.service import EMAIL_TAKEN, clean_email, issue_session
 from src.config import settings
 from src.database import Session, transaction
@@ -114,8 +115,13 @@ async def add_role(
     """
     user_id = _user_id(actor)
     if role == "researcher":
+        # One shared code: limit wrong tries per account and across accounts
+        # (docs-and-plan#359), checked before the code so a right guess past
+        # the limit is refused too.
+        await attempts.check(session, attempts.RESEARCHER_CODE, str(user_id))
         expected = settings.RESEARCHER_SIGNUP_CODE
         if not expected or not hmac.compare_digest((signup_code or "").encode(), expected.encode()):
+            await attempts.record(session, attempts.RESEARCHER_CODE, str(user_id))
             raise Forbidden("รหัสลงทะเบียนนักวิจัยไม่ถูกต้อง")
     elif role not in SELF_SERVICE_ROLES:
         raise Forbidden(f"Role '{role}' is granted by an admin")
