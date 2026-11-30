@@ -11,6 +11,7 @@ Owns:
     auth.refresh_token
     auth.sso_used_token
     auth.password_reset_code
+    auth.failed_attempt
 
 All SQL for these tables lives in this file and nowhere else (CONVENTIONS.md §2).
 Other code calls the functions here.

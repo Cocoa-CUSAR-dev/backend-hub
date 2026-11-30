@@ -1,7 +1,7 @@
 """Limits on guessing: wrong sign-in passwords and wrong researcher sign-up
 codes (docs-and-plan#359, #360).
 
-Each wrong try is kept in auth.failed_attempt (owned by src/db/auth.py). Once
+Each wrong try is kept in the failed-attempt table (db.auth owns it). Once
 a limit is reached within its window, further tries are refused with 429,
 even a right one, until older tries drop out of the window. The count lives
 in the database because each Vercel request may run in a fresh process.
