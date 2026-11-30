@@ -11,7 +11,8 @@ then save the response and write its handler-table row in one transaction.
 Only the form's own checked fields reach the handler table (dissect's
 allow-list), so a hand-made request can't set a column the form never asks.
 
-A farmer may only file an answer about one of their own farms (farmer_farm).
+A farmer may only file, or edit, an answer about one of their own farms
+(farmer_farm).
 Hub collectors and processors record work on other people's farms, so their
 farm choice is not limited. Go checked neither.
 
@@ -163,7 +164,9 @@ async def edit(
     require(actor, "update:response:own")
     user_id = _caller(actor)
     _, _, form = await _form_for(session, user_id, task_id)
-    await _check(session, form, answer)
+    # Same farm rule as submit, so an edit can't move an answer onto a farm
+    # the caller could not have submitted it about.
+    await _check(session, form, answer, _farm_owner(actor, user_id))
     target = response_id or await db.tasks.latest_response_id(session, user_id, task_id)
     if target is None:
         raise NotFound(_NO_RESPONSE)
