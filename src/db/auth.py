@@ -443,6 +443,15 @@ async def existing_user_ids(session: AsyncSession, user_ids: Sequence[UUID]) -> 
     return set(result.scalars())
 
 
+async def role_ids_of(session: AsyncSession, user_id: UUID) -> list[UUID]:
+    """The roles this user holds now."""
+    result = await session.execute(
+        text("SELECT role_id FROM auth.user_role WHERE user_id = :user_id"),
+        {"user_id": user_id},
+    )
+    return list(result.scalars())
+
+
 async def user_ids_with_any_role(session: AsyncSession, role_ids: Sequence[UUID]) -> set[UUID]:
     """Who holds at least one of these roles."""
     if not role_ids:
