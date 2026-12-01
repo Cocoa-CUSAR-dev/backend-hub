@@ -1,6 +1,6 @@
 # Cocoa Backend Hub
 
-The one backend for the Cocoa Supply Chain Databank (Is Thai Cacao). It started as the LINE OA chatbot. The Kotlin `web-backend` (researcher web app) and the Go `mobile-backend` (mobile app) are now being merged into it, so that web, mobile and LINE share:
+The one backend for the Cocoa Supply Chain Databank (Is Thai Cacao). It started as the LINE OA chatbot. The Kotlin `web-backend` (researcher web app) and the Go `mobile-backend` (mobile app) have been merged into it (docs-and-plan#257) and are retired (docs-and-plan#267), so web, mobile and LINE share:
 
 - one login
 - one set of permission checks
@@ -10,14 +10,16 @@ The one backend for the Cocoa Supply Chain Databank (Is Thai Cacao). It started 
 
 ## Where the merge stands
 
-| Part | Status |
-|---|---|
-| LINE chatbot (webhook, LIFF, conversation, reminders) | moved into `chat/`, `jobs/`, `line/client.py` and `reminders/`; all of its SQL is in `src/db/`, and the conventions check passes with only Go's "use last answer" client left in the baseline. LINE and LIFF list tasks with `tasks.service.list_for` as an `Actor`, a confirmed answer is saved with `tasks.answers.submit` (`chat/submit.py`, in its own session; it needs `create:response:own`, database V35), a form is read with `forms.detail.load_chat_form`, and the reminder schedule functions take an `Actor`. Still to do: the conversation functions in `chat/service.py` take no `actor` yet, and "use last answer" still asks Go (`src/tasks/client.py`) until `tasks.service.autofill` exists (docs-and-plan#264) |
-| Foundation: one `config.py`, one `exceptions.py`, `actor.py`, `clock.py`, `src/db/` owners, conventions check in CI | done |
-| Login + roles (from Kotlin + Go) | next |
-| Mobile endpoints (from Go) / web endpoints (from Kotlin) | planned |
+Done. Everything the old backends did is here, and nothing calls them any more:
 
-Until a part is merged, this service still calls the old backend for it: only `src/tasks/client.py` is left, calling Go for "use last answer". It is deleted when that part moves in.
+| Part | Where it is now |
+|---|---|
+| LINE chatbot (webhook, LIFF, conversation, reminders) | `chat/`, `jobs/`, `line/`, `reminders/` |
+| Login, roles and permissions (from Kotlin + Go) | `auth/`, `me/`, `actor.py` |
+| Mobile endpoints (from Go) | `tasks/`, `agriculture/`, `collection/`, `processing/`, `ref/` |
+| Web endpoints (from Kotlin) | `forms/`, `admin/`, `analytics/`, `reports/` |
+
+Still open: the conversation functions in `chat/service.py` take no `actor` yet.
 
 ## Tech stack
 
@@ -41,10 +43,10 @@ src/
 ├── llm/                 # the only LiteLLM caller
 ├── chat/                # LINE door + chatbot brain (webhook, LIFF, ui/, state machine, intent, parsing)
 ├── line/                # client.py (the one linebot importer) + service.py (outgoing messages); the rest is moving out
-├── forms/  tasks/  diary/  sso/   # feature folders; tasks/client.py is the last call to Go
+├── forms/  tasks/  diary/  sso/   # feature folders
 ├── reminders/  notifications/
 ├── jobs/                # cron door (/internal/cron/*) and the scheduler
-└── ...                  # feature folders arrive with the merge: auth/ me/ agriculture/ ...
+└── ...                  # more feature folders: auth/ me/ agriculture/ collection/ ...
 scripts/check_conventions.py       # CI guard for CONVENTIONS.md
 tests/                             # mirrors src/
 liff/                              # the LIFF front end

@@ -3,7 +3,7 @@
 > Read this once before your first PR, and keep it open while reviewing.
 > `AGENTS.md` points here, so AI coding tools follow the same rules.
 
-This repo is becoming **the one backend**. The Kotlin `web-backend` and the Go `mobile-backend` are being moved into it, next to the LINE chatbot that already lives here. Until that is finished, some code still follows the old layout. Section 13 explains how the rules apply to it.
+This repo is **the one backend**. The Kotlin `web-backend` and the Go `mobile-backend` were moved into it, next to the LINE chatbot that already lived here, and are retired (docs-and-plan#257, #267). Section 13 explains how the rules apply to code written before them.
 
 ## The one rule behind all the others
 
