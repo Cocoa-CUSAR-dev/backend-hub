@@ -2,7 +2,7 @@
 into a probe handler table created inside the test's transaction."""
 
 from collections.abc import Iterator
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -10,8 +10,9 @@ import pytest
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src import clock
 from src.actor import Actor
-from src.exceptions import Forbidden, HandlerNotSupported, Invalid, NotFound
+from src.exceptions import Forbidden, HandlerNotSupported, Invalid, NotFound, TaskNotOpenYet
 from src.forms import detail, registry
 from src.tasks import answers, dissect
 from tests.db.conftest import insert
@@ -265,3 +266,45 @@ async def test_collectors_and_processors_submit_about_any_farm(
 
     [row] = await _rows(db_session, "SELECT farm_id FROM agriculture.probe_answers")
     assert str(row.farm_id) == someone_elses
+
+
+# ---- the task's window (docs-and-plan#349) ----------------------------------------
+
+
+async def _move_window(
+    session: AsyncSession, task: UUID, open_at: datetime, close_at: datetime | None
+) -> None:
+    await session.execute(
+        text("UPDATE form.task SET open_at = :o, close_at = :c WHERE task_id = :t"),
+        {"o": open_at, "c": close_at, "t": task},
+    )
+
+
+async def test_an_answer_before_the_task_opens_is_refused_and_writes_nothing(
+    db_session: AsyncSession, task: UUID
+) -> None:
+    now = clock.bangkok_now().replace(tzinfo=None)  # open_at is Bangkok wall-clock
+    opens = (now + timedelta(days=1)).replace(hour=8, minute=0, second=0, microsecond=0)
+    await _move_window(db_session, task, opens, opens + timedelta(hours=10))
+    me = await _farmer(db_session)
+    farm = await _farm(db_session, me)
+
+    with pytest.raises(TaskNotOpenYet) as error:
+        await answers.submit(db_session, me, task, {"farm_id": farm, "weight_kg": "1"})
+
+    assert error.value.status_code == 409
+    # The farmer is told when it opens, in Bangkok time.
+    assert f"{opens:%d/%m/%Y}" in error.value.detail and "08:00" in error.value.detail
+    assert await _rows(db_session, "SELECT 1 FROM form.response") == []
+
+
+async def test_a_late_answer_is_still_taken(db_session: AsyncSession, task: UUID) -> None:
+    # Past close_at the task is OVERDUE, but the answer is kept, as in Go.
+    now = clock.bangkok_now().replace(tzinfo=None)
+    await _move_window(db_session, task, now - timedelta(days=3), now - timedelta(days=1))
+    me = await _farmer(db_session)
+    farm = await _farm(db_session, me)
+
+    out = await answers.submit(db_session, me, task, {"farm_id": farm, "weight_kg": "1"})
+
+    assert out.response_id is not None
