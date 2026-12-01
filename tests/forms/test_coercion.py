@@ -60,13 +60,12 @@ def test_a_value_that_doesnt_fit_is_invalid(kind: str, raw: str, message: str) -
     assert e.value.fields == {"value": message}
 
 
-def test_only_simple_types_are_editable() -> None:
+def test_simple_types_and_choices_are_editable() -> None:
     assert [
         k for k in ("VARCHAR", "int", "OPTION", "GEODATA", None) if coercion.is_editable(k)
-    ] == [
-        "VARCHAR",
-        "int",
-    ]
+    ] == ["VARCHAR", "int", "OPTION"]
+    # A choice is checked against the database (forms.responses), not by coerce().
+    assert coercion.is_choice("option") and not coercion.is_choice("VARCHAR")
 
 
 def test_display_and_as_text_read_like_jackson() -> None:

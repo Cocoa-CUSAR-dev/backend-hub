@@ -15,8 +15,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.actor import Actor
 from src.exceptions import Forbidden, FormNotFound, Invalid, ResponseNotFound
-from src.forms import responses
-from src.forms.schemas import CorrectionIn
+from src.forms import detail, registry, responses
+from src.forms.schemas import CorrectionIn, ReviewFieldOut
 from tests.db.conftest import db_session, insert  # noqa: F401 -- the fixture
 
 RESEARCHER_PERMS = frozenset({"read:response:all", "update:response:all"})
@@ -167,7 +167,8 @@ async def test_review_is_newest_first_field_by_field(
     fields = {f.field_name: f for f in rows[1].fields}
     assert list(fields) == ["farm_id", "kg", "note"]  # each field once, question order
     assert (fields["kg"].value, fields["kg"].editable, fields["kg"].source) == ("12.5", True, None)
-    assert (fields["farm_id"].editable, rows[0].fields[2].value) == (False, None)
+    # A choice can be corrected by picking another one (docs-and-plan#347).
+    assert (fields["farm_id"].editable, rows[0].fields[2].value) == (True, None)
 
 
 async def test_review_says_where_the_chatbot_got_each_value(
@@ -309,7 +310,7 @@ async def test_a_correction_rewrites_one_field_and_logs_it(
     ("field", "value", "error"),
     [
         ("nope", "x", "fieldName"),
-        ("farm_id", "f-9", "fieldName"),  # OPTION can't be corrected here
+        ("farm_id", "f-9", "value"),  # no farm list in this schema: nothing to pick from
         ("kg", "heavy", "value"),
     ],
 )
@@ -341,3 +342,176 @@ async def test_a_correction_needs_update_permission_and_a_real_answer(
         await responses.correct(
             db_session, _actor(), world.form_id, uuid4(), "kg", CorrectionIn(value="1")
         )
+
+
+# ---- correcting a choice (docs-and-plan#347) ------------------------------------------
+
+
+@dataclass
+class Places:
+    form_id: UUID
+    response_id: UUID
+    chumphon: str
+    bangkok: str
+    mueang: str  # in Chumphon
+    pathum_wan: str  # in Bangkok
+    researcher: UUID
+
+
+@pytest.fixture
+async def places(db_session: AsyncSession) -> Places:  # noqa: F811
+    """A form asking province then district, district's choices filtered by
+    province (as plot_id is by farm_id), and one answer: Chumphon, Mueang."""
+    s = db_session
+    registry.reset_cache()
+    detail.reset_cache()
+    chumphon = await insert(s, "ref.province_constant", province_name_th="ชุมพร")
+    bangkok = await insert(s, "ref.province_constant", province_name_th="กรุงเทพมหานคร")
+    mueang = await insert(
+        s, "ref.district_constant", province_id=chumphon, district_name_th="เมืองชุมพร"
+    )
+    pathum_wan = await insert(
+        s, "ref.district_constant", province_id=bangkok, district_name_th="ปทุมวัน"
+    )
+    await insert(
+        s, "form.field_dependency", child_field="district_id", parent_field="province_id",
+        link_table="ref.district_constant", link_column="province_id", label_th="อำเภอ",
+    )  # fmt: skip
+    task = await insert(s, "form.task", title="ที่อยู่")
+    form = await insert(s, "form.task_form", task_id=task, handler="farm", version=1)
+    section = await insert(s, "form.section", form_id=form, title="a", sort_order=0)
+    for order, field in enumerate(("province_id", "district_id")):
+        await insert(
+            s, "form.question", section_id=section, field_name=field, label=field,
+            input_type="OPTION", sort_order=order,
+        )  # fmt: skip
+    farmer = await _user(s, "f")
+    assert task and form and chumphon and bangkok and mueang and pathum_wan
+    w = World(form, task, {}, farmer, uuid4(), uuid4(), {})
+    response = await _response(
+        s, w, farmer, datetime(2026, 11, 1),
+        {"province_id": str(chumphon), "district_id": str(mueang)},
+    )  # fmt: skip
+    researcher = await _user(s, "r")  # corrected_by must be a real account
+    # Saved now, so a refused correction (which rolls back) doesn't take the
+    # setup with it; the test's outer transaction still undoes it all.
+    await s.commit()
+    return Places(
+        form, response, str(chumphon), str(bangkok), str(mueang), str(pathum_wan), researcher
+    )
+
+
+async def _fix(
+    s: AsyncSession, p: Places, field: str, value: str, reason: str | None = None
+) -> ReviewFieldOut:
+    return await responses.correct(
+        s, _actor(user_id=p.researcher), p.form_id, p.response_id, field,
+        CorrectionIn(value=value, reason=reason),
+    )  # fmt: skip
+
+
+async def _answer(s: AsyncSession, p: Places) -> dict[str, Any]:
+    raw = (
+        await s.execute(
+            text("SELECT answer FROM form.response WHERE response_id = :r"), {"r": p.response_id}
+        )
+    ).scalar_one()
+    return json.loads(raw) if isinstance(raw, str) else dict(raw)
+
+
+async def _log(s: AsyncSession, p: Places) -> list[tuple[Any, ...]]:
+    rows = await s.execute(
+        text(
+            "SELECT field_name, old_value, new_value, reason FROM form.response_correction_log"
+            " WHERE response_id = :r ORDER BY field_name"
+        ),
+        {"r": p.response_id},
+    )
+    return [tuple(r) for r in rows]
+
+
+async def test_a_choice_is_corrected_to_another_choice_with_its_name(
+    db_session: AsyncSession,  # noqa: F811
+    places: Places,
+) -> None:
+    other = await insert(
+        db_session, "ref.district_constant", province_id=places.chumphon, district_name_th="ท่าแซะ"
+    )
+
+    out = await _fix(db_session, places, "district_id", str(other), "ผิดอำเภอ")
+
+    assert (out.value, out.value_label, out.editable) == (str(other), "ท่าแซะ", True)
+    assert (await _answer(db_session, places))["district_id"] == str(other)
+    assert await _log(db_session, places) == [("district_id", places.mueang, str(other), "ผิดอำเภอ")]
+
+
+@pytest.mark.parametrize(
+    ("value", "message"),
+    [
+        ("not-a-district", "Pick one of this question's choices"),
+        ("  ", "must not be blank"),
+        # Pathum Wan is in Bangkok, and this answer's province is Chumphon.
+        ("PATHUM_WAN", "doesn't belong to the province_id"),
+    ],
+)
+async def test_a_choice_correction_must_be_a_valid_choice(
+    db_session: AsyncSession,  # noqa: F811
+    places: Places,
+    value: str,
+    message: str,
+) -> None:
+    value = places.pathum_wan if value == "PATHUM_WAN" else value
+    with pytest.raises(Invalid) as e:
+        await _fix(db_session, places, "district_id", value)
+    assert message in e.value.fields["value"]
+    assert (await _answer(db_session, places))["district_id"] == places.mueang  # unchanged
+    assert await _log(db_session, places) == []
+
+
+async def test_changing_the_parent_clears_a_child_that_no_longer_fits_and_logs_it(
+    db_session: AsyncSession,  # noqa: F811
+    places: Places,
+) -> None:
+    # Moving the answer to Bangkok: Mueang Chumphon can't stay, so it is
+    # cleared (and logged) instead of blocking the move; the district can
+    # then be set to one in Bangkok.
+    out = await _fix(db_session, places, "province_id", places.bangkok)
+
+    assert out.value_label == "กรุงเทพมหานคร"
+    assert await _answer(db_session, places) == {
+        "province_id": places.bangkok,
+        "district_id": None,
+    }
+    log = await _log(db_session, places)
+    assert log[0][:3] == ("district_id", places.mueang, None)
+    assert "province_id changed" in log[0][3]
+    assert log[1] == ("province_id", places.chumphon, places.bangkok, None)
+
+    await _fix(db_session, places, "district_id", places.pathum_wan)
+    assert (await _answer(db_session, places))["district_id"] == places.pathum_wan
+
+
+async def test_changing_the_parent_keeps_a_child_that_still_fits(
+    db_session: AsyncSession,  # noqa: F811
+    places: Places,
+) -> None:
+    # Same province again: the district still belongs to it, nothing cleared.
+    await _fix(db_session, places, "province_id", places.chumphon)
+    assert (await _answer(db_session, places))["district_id"] == places.mueang
+    assert [row[0] for row in await _log(db_session, places)] == ["province_id"]
+
+
+async def test_a_multi_choice_answer_cant_be_corrected_yet(
+    db_session: AsyncSession,  # noqa: F811
+    places: Places,
+) -> None:
+    await db_session.execute(
+        text("UPDATE form.response SET answer = CAST(:a AS jsonb) WHERE response_id = :r"),
+        {"a": json.dumps({"district_id": [places.mueang]}), "r": places.response_id},
+    )
+    review = await responses.review(db_session, _actor(), places.form_id)
+    district = next(f for f in review[0].fields if f.field_name == "district_id")
+    assert district.editable is False
+    with pytest.raises(Invalid) as e:
+        await _fix(db_session, places, "district_id", places.mueang)
+    assert "multi-choice" in e.value.fields["value"]

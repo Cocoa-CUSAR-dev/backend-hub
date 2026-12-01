@@ -115,7 +115,8 @@
       ],
       "hub": {
         "ignore": [
-          "*.fields.*.valueLabel"
+          "*.fields.*.valueLabel",
+          "*.fields.*.editable"
         ]
       }
     },
@@ -176,7 +177,8 @@
       ],
       "hub": {
         "ignore": [
-          "*.fields.*.valueLabel"
+          "*.fields.*.valueLabel",
+          "*.fields.*.editable"
         ]
       }
     },
