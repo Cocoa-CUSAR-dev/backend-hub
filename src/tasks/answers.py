@@ -26,7 +26,13 @@ from uuid import UUID, uuid4
 from src import clock, db
 from src.actor import Actor, require
 from src.database import Session, transaction
-from src.exceptions import AnswerRejectedByDatabase, Forbidden, Invalid, NotFound
+from src.exceptions import (
+    AnswerRejectedByDatabase,
+    Forbidden,
+    Invalid,
+    NotFound,
+    TaskNotOpenYet,
+)
 from src.forms.detail import load_form
 from src.forms.schemas import FormOut
 from src.forms.validation import answer_errors, checked_fields
@@ -113,6 +119,16 @@ def _labelled(error: AnswerRejectedByDatabase, form: FormOut) -> Invalid:
     return Invalid("ข้อมูลไม่ผ่านการตรวจสอบ", fields={error.column or "answer": message})
 
 
+async def _open_yet(session: Session, task_id: UUID) -> None:
+    """Refuse an answer before the task opens. open_at is Bangkok wall-clock,
+    so it is compared with naive Bangkok now (docs-and-plan#254). A late
+    answer (after close_at) is still taken: the task shows OVERDUE."""
+    window = await db.tasks.task_window(session, task_id)
+    opens = window.open_at if window else None
+    if opens is not None and clock.bangkok_now().replace(tzinfo=None) < opens:
+        raise TaskNotOpenYet(f"งานนี้ยังไม่เปิดให้ส่ง จะเปิดวันที่ {opens:%d/%m/%Y} เวลา {opens:%H:%M} น.")
+
+
 async def submit(
     session: Session, actor: Actor, task_id: UUID, answer: dict[str, Any]
 ) -> AnswerSavedOut:
@@ -120,11 +136,13 @@ async def submit(
 
     A multi-submit task takes as many answers as the farmer files; a
     single-submit one takes a new answer each time too, as in Go (the app
-    edits instead once it sees COMPLETED).
+    edits instead once it sees COMPLETED). Not before the task opens
+    (TaskNotOpenYet, 409).
     """
     require(actor, "create:response:own")
     user_id = _caller(actor)
     form_id, handler, form = await _form_for(session, user_id, task_id)
+    await _open_yet(session, task_id)
     await dissect.handler_table(session, handler)  # 501 before anything is written
     await _check(session, form, answer, _farm_owner(actor, user_id))
     # Go stored the task id inside the answer too; readers of old rows rely on it.

@@ -122,6 +122,13 @@ class InvalidServiceKey(Unauthorized):
     detail = "Invalid or missing service key"
 
 
+class TaskNotOpenYet(Conflict):
+    """An answer sent before the task's open_at (docs-and-plan#349). After
+    close_at an answer is still taken: the task is OVERDUE, as in Go."""
+
+    detail = "งานนี้ยังไม่เปิดให้ส่ง"
+
+
 class ConversationNotFound(NotFound):
     detail = "Conversation not found"
 
