@@ -59,8 +59,11 @@ async def seed(api: str, dsn: str, counts: dict[str, int], answers: int, harvest
             " weight_kg numeric)"
         )
         await db.execute(
-            "INSERT INTO form.handler_registry (handler, schema_name, table_name)"
-            " VALUES ($1, 'agriculture', 'loadtest_answers') ON CONFLICT DO NOTHING",
+            "INSERT INTO form.handler_registry"
+            " (handler, schema_name, table_name, label_th, description_th, category, frequency)"
+            " VALUES ($1, 'agriculture', 'loadtest_answers', 'loadtest: น้ำหนักผลโกโก้',"
+            " 'ข้อมูลทดสอบโหลด (docs-and-plan#333) ลบได้', 'harvest', 'daily')"
+            " ON CONFLICT DO NOTHING",
             HANDLER,
         )
         task_id, form_id = await _task(db)
