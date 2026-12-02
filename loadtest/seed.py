@@ -446,6 +446,9 @@ async def _delete_all(
         await db.execute(
             "DELETE FROM agriculture.farmer_farm WHERE farmer_id = ANY($1::uuid[])", user_ids
         )
+        # A trigger keeps a ref.*_constant copy of every farm, hub and station;
+        # its foreign key is checked before the trigger's own delete runs.
+        await db.execute("DELETE FROM ref.farm_constant WHERE farm_id = ANY($1::uuid[])", farm_ids)
         await db.execute("DELETE FROM agriculture.farm WHERE farm_id = ANY($1::uuid[])", farm_ids)
         await db.execute(
             "DELETE FROM processing.batch WHERE processing_station_id = ANY($1::uuid[])",
@@ -453,6 +456,11 @@ async def _delete_all(
         )
         await db.execute(
             "DELETE FROM processing.processor_processing_station"
+            " WHERE processing_station_id = ANY($1::uuid[])",
+            station_ids,
+        )
+        await db.execute(
+            "DELETE FROM ref.processing_station_constant"
             " WHERE processing_station_id = ANY($1::uuid[])",
             station_ids,
         )
@@ -470,6 +478,7 @@ async def _delete_all(
             "auth.user_role",
         ):
             await db.execute(f"DELETE FROM {table} WHERE user_id = ANY($1::uuid[])", user_ids)
+        await db.execute("DELETE FROM ref.hub_constant WHERE hub_id = ANY($1::uuid[])", hub_ids)
         await db.execute("DELETE FROM processing.hub WHERE hub_id = ANY($1::uuid[])", hub_ids)
         await db.execute("DELETE FROM auth.user_account WHERE user_id = ANY($1::uuid[])", user_ids)
 
