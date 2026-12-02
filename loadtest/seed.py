@@ -36,6 +36,7 @@ import os
 import random
 import secrets
 import sys
+from datetime import datetime
 from pathlib import Path
 
 import asyncpg
@@ -74,8 +75,17 @@ async def seed(api: str, dsn: str, counts: dict[str, int], answers: int, harvest
         headers = {"x-vercel-protection-bypass": bypass} if bypass else {}
         async with httpx.AsyncClient(base_url=api, timeout=60, headers=headers) as client:
             seeded: dict[str, list[dict]] = {}
+
+            def save() -> None:
+                # Written after every step, so --cleanup can always find what
+                # was made, even when a later step fails.
+                _write(task_id, form_id, seeded)
+
             for role, count in counts.items():
-                seeded[role] = [await _account(client, db, role) for _ in range(count)]
+                seeded[role] = []
+                for _ in range(count):
+                    seeded[role].append(await _account(client, db, role))
+                    save()
 
             for i, farmer in enumerate(seeded["farmers"]):
                 farmer["farm_id"] = str(
@@ -87,27 +97,42 @@ async def seed(api: str, dsn: str, counts: dict[str, int], answers: int, harvest
                         *place,
                     )
                 )
+                # farmer_farm needs the farmer's profile row first.
+                await db.execute(
+                    "INSERT INTO agriculture.farmer"
+                    " (user_id, first_name, subdistrict_id, district_id, province_id)"
+                    " VALUES ($1, 'loadtest', $2, $3, $4) ON CONFLICT DO NOTHING",
+                    farmer["user_id"],
+                    *place,
+                )
                 await db.execute(
                     "INSERT INTO agriculture.farmer_farm (farmer_id, farm_id) VALUES ($1, $2)",
                     farmer["user_id"],
                     farmer["farm_id"],
                 )
+                save()
             for i, collector in enumerate(seeded["hub_collectors"]):
                 collector["hub_id"] = str(await _hub(db, collector["user_id"], i, place))
+                save()
             for i, processor in enumerate(seeded["processors"]):
                 processor["station_id"] = str(await _station(db, processor["user_id"], i, place))
+                save()
 
             await _harvests(db, seeded, harvests)
             await _answers(client, db, seeded["farmers"], task_id, answers)
     finally:
         await db.close()
 
+    _write(task_id, form_id, seeded)
+    summary = ", ".join(f"{len(v)} {k}" for k, v in seeded.items())
+    print(f"seeded {summary} and task {task_id} -> {OUT}")
+
+
+def _write(task_id: object, form_id: object, seeded: dict) -> None:
     OUT.write_text(
         json.dumps({"task_id": str(task_id), "form_id": str(form_id), **seeded}, indent=2),
         encoding="utf-8",
     )
-    summary = ", ".join(f"{len(v)} {k}" for k, v in seeded.items())
-    print(f"seeded {summary} and task {task_id} -> {OUT}")
 
 
 ROLE_NAMES = {
@@ -323,70 +348,130 @@ async def cleanup(dsn: str) -> None:
     farmers = seeded.get("farmers", seeded.get("users", []))
     groups = {**{k: seeded.get(k, []) for k in ROLE_NAMES}, "farmers": farmers}
     user_ids = [u["user_id"] for accounts in groups.values() for u in accounts]
-    farm_ids = [u["farm_id"] for u in farmers]
-    hub_ids = [u["hub_id"] for u in groups["hub_collectors"]]
-    station_ids = [u["station_id"] for u in groups["processors"]]
+    # A seed that failed part-way left some of these out.
+    farm_ids = [u["farm_id"] for u in farmers if "farm_id" in u]
+    hub_ids = [u["hub_id"] for u in groups["hub_collectors"] if "hub_id" in u]
+    station_ids = [u["station_id"] for u in groups["processors"] if "station_id" in u]
     db = await asyncpg.connect(dsn)
     try:
-        async with db.transaction():
-            harvest_ids = (
-                "SELECT harvest_id FROM collection.harvest WHERE farm_id = ANY($1::uuid[])"
-            )
-            for table in ("collection.harvest_collection", "collection.harvest_grade_detail"):
-                await db.execute(
-                    f"DELETE FROM {table} WHERE harvest_id IN ({harvest_ids})", farm_ids
-                )
-            await db.execute(
-                "DELETE FROM collection.harvest WHERE farm_id = ANY($1::uuid[])", farm_ids
-            )
-            await db.execute(
-                "DELETE FROM agriculture.loadtest_answers WHERE farm_id = ANY($1::uuid[])", farm_ids
-            )
-            await db.execute(
-                "DELETE FROM form.response_correction_log WHERE corrected_by = ANY($1::uuid[])"
-                " OR response_id IN (SELECT response_id FROM form.response"
-                " WHERE user_id = ANY($1::uuid[]))",
-                user_ids,
-            )
-            await db.execute("DELETE FROM form.response WHERE user_id = ANY($1::uuid[])", user_ids)
-            await db.execute(
-                "DELETE FROM agriculture.farmer_farm WHERE farmer_id = ANY($1::uuid[])", user_ids
-            )
-            await db.execute(
-                "DELETE FROM agriculture.farm WHERE farm_id = ANY($1::uuid[])", farm_ids
-            )
-            await db.execute(
-                "DELETE FROM processing.batch WHERE processing_station_id = ANY($1::uuid[])",
-                station_ids,
-            )
-            await db.execute(
-                "DELETE FROM processing.processor_processing_station"
-                " WHERE processing_station_id = ANY($1::uuid[])",
-                station_ids,
-            )
-            await db.execute(
-                "DELETE FROM processing.processing_station"
-                " WHERE processing_station_id = ANY($1::uuid[])",
-                station_ids,
-            )
-            for table in (
-                "processing.processor",
-                "processing.hub_collector",
-                "research.researcher",
-                "auth.refresh_token",
-                "auth.user_role",
-            ):
-                await db.execute(f"DELETE FROM {table} WHERE user_id = ANY($1::uuid[])", user_ids)
-            await db.execute("DELETE FROM processing.hub WHERE hub_id = ANY($1::uuid[])", hub_ids)
-            await db.execute(
-                "DELETE FROM auth.user_account WHERE user_id = ANY($1::uuid[])", user_ids
-            )
+        await _delete_all(db, user_ids, farm_ids, hub_ids, station_ids)
     finally:
         await db.close()
     print(
         f"removed {len(user_ids)} accounts, their farms, hubs, stations, harvests and answers"
         " (the task stays for the next run)"
     )
+
+
+async def cleanup_since(dsn: str, since: str, yes: bool) -> None:
+    """Accounts a failed seed made before it could write users.json: every
+    phone-number username created since `since` (UTC), with what hangs off
+    them. Lists them first; deletes only with --yes."""
+    db = await asyncpg.connect(dsn)
+    try:
+        rows = await db.fetch(
+            "SELECT user_id, username, created_at FROM auth.user_account"
+            " WHERE created_at >= $1::timestamp AND username ~ '^09[0-9]{8}$'"
+            " ORDER BY created_at",
+            datetime.fromisoformat(since),
+        )
+        for r in rows:
+            print(f"  {r['created_at']:%Y-%m-%d %H:%M:%S}  {r['username']}")
+        print(f"{len(rows)} accounts created since {since} UTC")
+        if not yes or not rows:
+            print("nothing deleted (add --yes to delete them)")
+            return
+        user_ids = [str(r["user_id"]) for r in rows]
+        farm_ids = [
+            str(r["farm_id"])
+            for r in await db.fetch(
+                "SELECT farm_id FROM agriculture.farmer_farm WHERE farmer_id = ANY($1::uuid[])",
+                user_ids,
+            )
+        ]
+        # A farm the failed step made before it could link it to anyone.
+        farm_ids += [
+            str(r["farm_id"])
+            for r in await db.fetch(
+                "SELECT farm_id FROM agriculture.farm f WHERE farm_name LIKE 'loadtest %'"
+                " AND created_at >= $1::timestamp AND NOT EXISTS"
+                " (SELECT 1 FROM agriculture.farmer_farm ff WHERE ff.farm_id = f.farm_id)",
+                datetime.fromisoformat(since),
+            )
+        ]
+        hub_ids = [
+            str(r["hub_id"])
+            for r in await db.fetch(
+                "SELECT hub_id FROM processing.hub_collector"
+                " WHERE user_id = ANY($1::uuid[]) AND hub_id IS NOT NULL",
+                user_ids,
+            )
+        ]
+        station_ids = [
+            str(r["processing_station_id"])
+            for r in await db.fetch(
+                "SELECT processing_station_id FROM processing.processor_processing_station"
+                " WHERE processor_id = ANY($1::uuid[])",
+                user_ids,
+            )
+        ]
+        await _delete_all(db, user_ids, farm_ids, hub_ids, station_ids)
+        print(f"removed {len(user_ids)} accounts and what they had")
+    finally:
+        await db.close()
+
+
+async def _delete_all(
+    db: asyncpg.Connection,
+    user_ids: list[str],
+    farm_ids: list[str],
+    hub_ids: list[str],
+    station_ids: list[str],
+) -> None:
+    async with db.transaction():
+        harvest_ids = "SELECT harvest_id FROM collection.harvest WHERE farm_id = ANY($1::uuid[])"
+        for table in ("collection.harvest_collection", "collection.harvest_grade_detail"):
+            await db.execute(f"DELETE FROM {table} WHERE harvest_id IN ({harvest_ids})", farm_ids)
+        await db.execute("DELETE FROM collection.harvest WHERE farm_id = ANY($1::uuid[])", farm_ids)
+        await db.execute(
+            "DELETE FROM agriculture.loadtest_answers WHERE farm_id = ANY($1::uuid[])", farm_ids
+        )
+        await db.execute(
+            "DELETE FROM form.response_correction_log WHERE corrected_by = ANY($1::uuid[])"
+            " OR response_id IN (SELECT response_id FROM form.response"
+            " WHERE user_id = ANY($1::uuid[]))",
+            user_ids,
+        )
+        await db.execute("DELETE FROM form.response WHERE user_id = ANY($1::uuid[])", user_ids)
+        await db.execute(
+            "DELETE FROM agriculture.farmer_farm WHERE farmer_id = ANY($1::uuid[])", user_ids
+        )
+        await db.execute("DELETE FROM agriculture.farm WHERE farm_id = ANY($1::uuid[])", farm_ids)
+        await db.execute(
+            "DELETE FROM processing.batch WHERE processing_station_id = ANY($1::uuid[])",
+            station_ids,
+        )
+        await db.execute(
+            "DELETE FROM processing.processor_processing_station"
+            " WHERE processing_station_id = ANY($1::uuid[])",
+            station_ids,
+        )
+        await db.execute(
+            "DELETE FROM processing.processing_station"
+            " WHERE processing_station_id = ANY($1::uuid[])",
+            station_ids,
+        )
+        for table in (
+            "agriculture.farmer",
+            "processing.processor",
+            "processing.hub_collector",
+            "research.researcher",
+            "auth.refresh_token",
+            "auth.user_role",
+        ):
+            await db.execute(f"DELETE FROM {table} WHERE user_id = ANY($1::uuid[])", user_ids)
+        await db.execute("DELETE FROM processing.hub WHERE hub_id = ANY($1::uuid[])", hub_ids)
+        await db.execute("DELETE FROM auth.user_account WHERE user_id = ANY($1::uuid[])", user_ids)
 
 
 def main() -> None:
@@ -406,6 +491,13 @@ def main() -> None:
     )
     parser.add_argument("--cleanup", action="store_true")
     parser.add_argument(
+        "--cleanup-since",
+        metavar="UTC_TIME",
+        help="list (and with --yes delete) phone-number accounts created since then,"
+        " for a seed that failed before writing users.json, e.g. 2026-12-02T10:00",
+    )
+    parser.add_argument("--yes", action="store_true", help="with --cleanup-since: delete")
+    parser.add_argument(
         "--not-production",
         action="store_true",
         help="required for a database that isn't on this machine: you checked it's a test branch",
@@ -424,11 +516,12 @@ def main() -> None:
         "researchers": args.researchers,
         "admins": args.admins,
     }
-    asyncio.run(
-        cleanup(args.db)
-        if args.cleanup
-        else seed(args.api, args.db, counts, args.answers, args.harvests)
-    )
+    if args.cleanup_since:
+        asyncio.run(cleanup_since(args.db, args.cleanup_since, args.yes))
+    elif args.cleanup:
+        asyncio.run(cleanup(args.db))
+    else:
+        asyncio.run(seed(args.api, args.db, counts, args.answers, args.harvests))
 
 
 if __name__ == "__main__":
