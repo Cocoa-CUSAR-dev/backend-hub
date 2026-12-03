@@ -155,6 +155,13 @@ async def _open_rounds(
                 if task_id is not None:
                     await db.forms.copy_form(session, recurrence.template_task_id, task_id)
                     await db.tasks.assign_users(session, task_id, people)
+                    # The rules too, so someone who gets the role while this
+                    # round is open sees it (docs-and-plan#348).
+                    await db.tasks.insert_recipients(
+                        session,
+                        task_id,
+                        await db.tasks.task_recipients(session, recurrence.template_task_id),
+                    )
         except Exception:
             logger.exception(
                 "recurrence round failed",

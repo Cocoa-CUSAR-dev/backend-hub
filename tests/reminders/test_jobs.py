@@ -8,7 +8,7 @@ from src.reminders.service import DueReminder
 _NOW = datetime(2026, 9, 7, 17, 5)  # 17:05, past a 17:00 time_of_day
 
 
-async def _run(*, due, owing, done, id_map, multicast_batched=None):
+async def _run(*, due, owing, done, id_map, multicast_batched=None, may_join=False):
     """multicast_batched, if given, should be an AsyncMock whose return
     value is (succeeded, failed) LINE user ids -- matching
     multicast_text_batched's real contract, not a side_effect that raises
@@ -19,6 +19,10 @@ async def _run(*, due, owing, done, id_map, multicast_batched=None):
     with (
         patch("src.reminders.service.due_reminders", new=AsyncMock(return_value=due)),
         patch("src.reminders.service.users_owing_task", new=AsyncMock(return_value=owing)),
+        patch(
+            "src.reminders.service.someone_may_still_join",
+            new=AsyncMock(return_value=may_join),
+        ),
         patch(
             "src.db.notify.already_reminded_since",
             new=AsyncMock(return_value=done),
@@ -88,6 +92,14 @@ async def test_nobody_owes_the_task_deactivates_the_schedule():
     multicast_batched.assert_not_awaited()
     record.assert_not_awaited()
     deactivate.assert_awaited_once_with(ANY, schedule[0].schedule_id)
+
+
+async def test_a_schedule_stays_on_while_someone_may_still_join():
+    _record, multicast_batched, deactivate = await _run(
+        due=_due(uuid4()), owing=[], done=set(), id_map={}, may_join=True
+    )
+    multicast_batched.assert_not_awaited()
+    deactivate.assert_not_awaited()
 
 
 async def test_deactivation_does_not_fire_while_someone_still_owes_the_task():

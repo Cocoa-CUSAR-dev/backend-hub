@@ -91,6 +91,18 @@ async def update_schedule(
         )
 
 
+async def someone_may_still_join(session: Session, task_id: UUID, now: datetime) -> bool:
+    """Whether a task nobody owes right now could be owed later: it is aimed at
+    a role and has not closed, so someone may yet get that role
+    (docs-and-plan#348). Its schedules must stay on until then.
+    """
+    window = await db.tasks.task_window(session, task_id)
+    if window is None or (window.close_at is not None and window.close_at < now):
+        return False
+    rules = await db.tasks.task_recipients(session, task_id)
+    return any(kind == "ROLE" for kind, _ in rules)
+
+
 async def users_owing_task(
     session: Session,
     task_id: UUID,
