@@ -325,18 +325,36 @@ async def _choice_correction(
     ):
         raise _refuse(f"That choice doesn't belong to the {dependency.parent_field} in this answer")
 
+    return choice_id, await _orphaned_by(session, field_name, choice_id, answer)
+
+
+async def _orphaned_by(
+    session: Session, field_name: str, choice_id: str, answer: dict[str, Any]
+) -> dict[str, Any]:
+    """The answers (field -> old value) that no longer fit once `field_name` is
+    `choice_id`: its children that don't belong to the new choice, and then
+    everything that depends on a cleared one (province -> district ->
+    subdistrict), which has no parent left to belong to."""
     orphaned: dict[str, Any] = {}
-    for child in await detail.children_of(session, field_name):
-        old = answer.get(child.child_field)
-        if old in (None, "") or isinstance(old, list):
-            continue
-        try:
-            child_choice, _ = await detail.find_choice(session, child.child_field, str(old))
-        except LookupError:
-            continue
-        if child_choice is None or child_choice.parent_id != choice_id:
-            orphaned[child.child_field] = old
-    return choice_id, orphaned
+    # (parent field, its new value; None once it is cleared)
+    changed: list[tuple[str, str | None]] = [(field_name, choice_id)]
+    while changed:
+        parent, value = changed.pop(0)
+        for child in await detail.children_of(session, parent):
+            name = child.child_field
+            old = answer.get(name)
+            if name == field_name or name in orphaned or old in (None, "") or isinstance(old, list):
+                continue
+            if value is not None:
+                try:
+                    child_choice, _ = await detail.find_choice(session, name, str(old))
+                except LookupError:
+                    continue
+                if child_choice is not None and child_choice.parent_id == value:
+                    continue
+            orphaned[name] = old
+            changed.append((name, None))
+    return orphaned
 
 
 async def correct(
@@ -405,13 +423,13 @@ async def correct(
                 old_value=coercion.display(child_old),
                 new_value=None,
                 corrected_by=actor.user_id,
-                reason=f"cleared: {field_name} changed, and it isn't one of its choices",
+                reason=f"cleared: {field_name} changed, and this no longer fits it",
                 corrected_at=now,
             )
     sources = await _sources(session, form.task_id, [found], all_questions)
     labels: Labels = {}
     if coercion.is_choice(question.input_type):
         name = await detail.ref_label(session, field_name, str(new))
-        if name is not None:
+        if name is not None and name != str(new):  # as _labels: grade_code is its own name
             labels[(field_name, str(new))] = name
     return _field(question, new, sources.get(response_id, {}).get(field_name), labels)

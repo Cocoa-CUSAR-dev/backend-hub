@@ -491,6 +491,39 @@ async def test_changing_the_parent_clears_a_child_that_no_longer_fits_and_logs_i
     assert (await _answer(db_session, places))["district_id"] == places.pathum_wan
 
 
+async def test_changing_the_parent_clears_the_grandchild_too(
+    db_session: AsyncSession,  # noqa: F811
+    places: Places,
+) -> None:
+    # village depends on district, which depends on province. Only the field
+    # names matter here: a grandchild of a cleared field goes without a lookup.
+    await insert(
+        db_session, "form.field_dependency", child_field="village_id",
+        parent_field="district_id", link_table="ref.district_constant",
+        link_column="province_id", label_th="หมู่บ้าน",
+    )  # fmt: skip
+    detail.reset_cache()
+    registry.reset_cache()
+    answer = {**await _answer(db_session, places), "village_id": "v-1"}
+    await db_session.execute(
+        text("UPDATE form.response SET answer = CAST(:a AS jsonb) WHERE response_id = :r"),
+        {"a": json.dumps(answer), "r": places.response_id},
+    )
+
+    await _fix(db_session, places, "province_id", places.bangkok)
+
+    assert await _answer(db_session, places) == {
+        "province_id": places.bangkok,
+        "district_id": None,
+        "village_id": None,
+    }
+    assert [row[0] for row in await _log(db_session, places)] == [
+        "district_id",
+        "province_id",
+        "village_id",
+    ]
+
+
 async def test_changing_the_parent_keeps_a_child_that_still_fits(
     db_session: AsyncSession,  # noqa: F811
     places: Places,
