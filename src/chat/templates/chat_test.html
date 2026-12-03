@@ -284,6 +284,14 @@ function showReply(reply) {
   }
 }
 
+// A reply, or the API's error shown as the bot's message: an error body has
+// `detail` and no `text`, and used to show up as "undefined" (#352).
+async function readReply(res) {
+  const body = await res.json().catch(() => ({}));
+  if (res.ok) return body;
+  return { text: '\u26A0\uFE0F ' + (body.detail || `${res.status} ${res.statusText}`), error: true };
+}
+
 async function startConversation(taskId, formId) {
   taskFormId = formId;
   done = false;
@@ -294,8 +302,8 @@ async function startConversation(taskId, formId) {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ task_id: taskId, task_form_id: formId }),
   });
-  const reply = await res.json();
-  conversationId = reply.conversation_id;
+  const reply = await readReply(res);
+  if (!reply.error) conversationId = reply.conversation_id;
   showReply(reply);
 }
 
@@ -311,7 +319,7 @@ async function submitAnswer(text) {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ conversation_id: conversationId, task_form_id: taskFormId, text }),
   });
-  showReply(await res.json());
+  showReply(await readReply(res));
 }
 
 async function sendAnswer() {
@@ -333,7 +341,7 @@ async function confirm() {
     body: JSON.stringify({ conversation_id: conversationId, task_form_id: taskFormId }),
   });
   done = true;
-  showReply(await res.json());
+  showReply(await readReply(res));
 }
 
 async function cancelConversation() {
@@ -345,7 +353,7 @@ async function cancelConversation() {
     body: JSON.stringify({ conversation_id: conversationId }),
   });
   done = true;
-  showReply(await res.json());
+  showReply(await readReply(res));
 }
 
 document.getElementById('send').onclick = sendAnswer;
