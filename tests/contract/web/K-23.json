@@ -79,7 +79,12 @@
             }
           ]
         }
-      ]
+      ],
+      "hub": {
+        "ignore": [
+          "*.answers.*.answerLabel"
+        ]
+      }
     },
     {
       "name": "multi-submit task",
@@ -131,7 +136,12 @@
           "questionTitle": "ตำแหน่งปัจจุบัน",
           "answers": []
         }
-      ]
+      ],
+      "hub": {
+        "ignore": [
+          "*.answers.*.answerLabel"
+        ]
+      }
     },
     {
       "name": "page of one",
@@ -184,7 +194,12 @@
             }
           ]
         }
-      ]
+      ],
+      "hub": {
+        "ignore": [
+          "*.answers.*.answerLabel"
+        ]
+      }
     },
     {
       "name": "unknown task",

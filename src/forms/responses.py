@@ -25,7 +25,7 @@ from src.database import Session, transaction
 from src.db.forms import FormQuestion, TaskForm
 from src.db.tasks import TaskResponse
 from src.exceptions import Forbidden, FormNotFound, Invalid, ResponseNotFound
-from src.forms import coercion
+from src.forms import coercion, detail
 from src.forms.schemas import (
     AnswerOut,
     CorrectionIn,
@@ -69,6 +69,57 @@ async def _names(session: Session, user_ids: list[UUID]) -> dict[UUID, str]:
     return names
 
 
+# ---- the names behind choice answers (docs-and-plan#346) ----------------------------
+
+Labels = dict[tuple[str, str], str]
+
+
+def _is_choice(input_type: str | None) -> bool:
+    return (input_type or "").upper() == "OPTION"
+
+
+def _ids(stored: Any) -> list[str]:
+    """The choice ids in one stored answer: one, or several for a multi-choice."""
+    if isinstance(stored, list):
+        return [str(v) for v in stored if v is not None and not isinstance(v, dict | list)]
+    if stored is None or isinstance(stored, dict):
+        return []
+    return [str(stored)]
+
+
+async def _labels(
+    session: Session, questions: list[FormQuestion], responses: list[TaskResponse]
+) -> Labels:
+    """(field, stored id) -> its choice's name, for every choice answer on the
+    page. Each distinct id is looked up once, not once per row."""
+    fields = {q.field_name for q in questions if q.field_name and _is_choice(q.input_type)}
+    wanted = {
+        (field, choice_id)
+        for r in responses
+        if isinstance(r.answer, dict)
+        for field in fields
+        for choice_id in _ids(r.answer.get(field))
+    }
+    found: Labels = {}
+    for field, choice_id in sorted(wanted):
+        name = await detail.ref_label(session, field, choice_id)
+        if name is not None and name != choice_id:
+            found[(field, choice_id)] = name
+    return found
+
+
+def _label_of(labels: Labels, field: str | None, stored: Any) -> str | None:
+    """The name(s) for one stored answer, comma-joined for a multi-choice; None
+    unless every id in it has a name."""
+    ids = _ids(stored)
+    if field is None or not ids:
+        return None
+    names = [labels.get((field, i)) for i in ids]
+    if any(n is None for n in names):
+        return None
+    return ", ".join(n for n in names if n is not None)
+
+
 # ---- one row per question -----------------------------------------------------------
 
 
@@ -85,14 +136,18 @@ async def answers_by_question(
     # One row per field, in question order; a field asked twice keeps its
     # first place and its last label, as Kotlin's map did.
     labels: dict[str | None, str] = {}
-    for q in await db.forms.form_questions(session, form_id):
+    questions = await db.forms.form_questions(session, form_id)
+    for q in questions:
         labels[q.field_name] = q.label or q.field_name or ""
+    choices = await _labels(session, questions, responses)
     return [
         QuestionAnswersOut(
             question_title=label,
             answers=[
                 AnswerOut(
-                    full_name=names.get(r.user_id, ""), answer=coercion.as_text(r.answer[field])
+                    full_name=names.get(r.user_id, ""),
+                    answer=coercion.as_text(r.answer[field]),
+                    answer_label=_label_of(choices, field, r.answer[field]),
                 )
                 for r in responses
                 if field is not None
@@ -148,14 +203,18 @@ async def _sources(
     }
 
 
-def _field(question: FormQuestion, stored: Any, source: str | None) -> ReviewFieldOut:
+def _field(
+    question: FormQuestion, stored: Any, source: str | None, labels: Labels
+) -> ReviewFieldOut:
     return ReviewFieldOut(
         field_name=question.field_name or "",
         label=question.label or "",
         input_type=question.input_type or "VARCHAR",
         value=coercion.display(stored),
         source=source,
-        editable=coercion.is_editable(question.input_type),
+        # A multi-choice answer (a list) can't be corrected yet: one pick only.
+        editable=coercion.is_editable(question.input_type) and not isinstance(stored, list),
+        value_label=_label_of(labels, question.field_name, stored),
     )
 
 
@@ -185,6 +244,7 @@ async def review(
     questions = _review_questions(all_questions)
     sources = await _sources(session, form.task_id, responses, all_questions)
     names = await _names(session, list({r.user_id for r in responses}))
+    choices = await _labels(session, questions, responses)
     return [
         SubmissionOut(
             response_id=r.response_id,
@@ -195,6 +255,7 @@ async def review(
                     q,
                     r.answer.get(q.field_name) if isinstance(r.answer, dict) else None,
                     sources.get(r.response_id, {}).get(q.field_name or ""),
+                    choices,
                 )
                 for q in questions
             ],
@@ -227,6 +288,73 @@ async def one_response(
 
 
 # ---- a correction -------------------------------------------------------------------
+
+
+def _refuse(message: str) -> Invalid:
+    return Invalid(message, fields={"value": message})
+
+
+async def _choice_correction(
+    session: Session, field_name: str, raw: str, answer: dict[str, Any]
+) -> tuple[str, dict[str, Any]]:
+    """The new id for a choice field, and the dependent answers it orphans
+    (field -> old value), which the caller clears (docs-and-plan#347).
+
+    The id must be one of the field's choices. A dependent field's pick (a
+    plot) must belong to the parent already answered (the farm). Changing a
+    parent clears a dependent answer that no longer belongs to it, rather
+    than refusing: otherwise moving an answer to another farm and plot could
+    never be done, one field at a time."""
+    if isinstance(answer.get(field_name), list):
+        raise _refuse("A multi-choice answer can't be corrected here yet")
+    choice_id = raw.strip()
+    if not choice_id:
+        raise _refuse("Corrected value must not be blank")
+    try:
+        choice, dependency = await detail.find_choice(session, field_name, choice_id)
+    except LookupError:
+        raise _refuse("This question has no list of choices to pick from") from None
+    if choice is None:
+        raise _refuse("Pick one of this question's choices")
+    parent_answer = answer.get(dependency.parent_field) if dependency else None
+    if (
+        dependency is not None
+        and parent_answer not in (None, "")
+        and choice.parent_id is not None
+        and choice.parent_id != str(parent_answer)
+    ):
+        raise _refuse(f"That choice doesn't belong to the {dependency.parent_field} in this answer")
+
+    return choice_id, await _orphaned_by(session, field_name, choice_id, answer)
+
+
+async def _orphaned_by(
+    session: Session, field_name: str, choice_id: str, answer: dict[str, Any]
+) -> dict[str, Any]:
+    """The answers (field -> old value) that no longer fit once `field_name` is
+    `choice_id`: its children that don't belong to the new choice, and then
+    everything that depends on a cleared one (province -> district ->
+    subdistrict), which has no parent left to belong to."""
+    orphaned: dict[str, Any] = {}
+    # (parent field, its new value; None once it is cleared)
+    changed: list[tuple[str, str | None]] = [(field_name, choice_id)]
+    while changed:
+        parent, value = changed.pop(0)
+        for child in await detail.children_of(session, parent):
+            name = child.child_field
+            old = answer.get(name)
+            if name == field_name or name in orphaned or old in (None, "") or isinstance(old, list):
+                continue
+            if value is not None:
+                try:
+                    child_choice, _ = await detail.find_choice(session, name, str(old))
+                except LookupError:
+                    continue
+                if child_choice is not None and child_choice.parent_id == value:
+                    continue
+            orphaned[name] = old
+            changed.append((name, None))
+    return orphaned
 
 
 async def correct(
@@ -264,8 +392,18 @@ async def correct(
             message = "This response has no answer data to correct"
             raise Invalid(message, fields={"value": message})
         old = found.answer.get(field_name)
-        new = coercion.coerce(question.input_type or "VARCHAR", body.value, old)
-        await db.tasks.set_answer(session, response_id, {**found.answer, field_name: new})
+        orphaned: dict[str, Any] = {}
+        if coercion.is_choice(question.input_type):
+            new: Any
+            new, orphaned = await _choice_correction(session, field_name, body.value, found.answer)
+        else:
+            new = coercion.coerce(question.input_type or "VARCHAR", body.value, old)
+        cleared = dict.fromkeys(orphaned)
+        await db.tasks.set_answer(
+            session, response_id, {**found.answer, field_name: new, **cleared}
+        )
+        now = clock.utc_now_naive()
+        reason = body.reason if body.reason and body.reason.strip() else None
         await db.tasks.log_correction(
             session,
             response_id=response_id,
@@ -273,8 +411,25 @@ async def correct(
             old_value=coercion.display(old),
             new_value=coercion.display(new),
             corrected_by=actor.user_id,
-            reason=body.reason if body.reason and body.reason.strip() else None,
-            corrected_at=clock.utc_now_naive(),
+            reason=reason,
+            corrected_at=now,
         )
+        # Each cleared dependent answer gets its own audit row, saying why.
+        for child, child_old in orphaned.items():
+            await db.tasks.log_correction(
+                session,
+                response_id=response_id,
+                field_name=child,
+                old_value=coercion.display(child_old),
+                new_value=None,
+                corrected_by=actor.user_id,
+                reason=f"cleared: {field_name} changed, and this no longer fits it",
+                corrected_at=now,
+            )
     sources = await _sources(session, form.task_id, [found], all_questions)
-    return _field(question, new, sources.get(response_id, {}).get(field_name))
+    labels: Labels = {}
+    if coercion.is_choice(question.input_type):
+        name = await detail.ref_label(session, field_name, str(new))
+        if name is not None and name != str(new):  # as _labels: grade_code is its own name
+            labels[(field_name, str(new))] = name
+    return _field(question, new, sources.get(response_id, {}).get(field_name), labels)

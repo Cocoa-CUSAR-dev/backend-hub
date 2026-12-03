@@ -91,6 +91,7 @@ These cases record what Kotlin really answers, with a `hub` override for what th
 | K-27..K-32 without `from`/`to` | 500 | missing required month | 422 |
 | K-10 form list | any order | no `ORDER BY` | compared unordered |
 | K-RUN | depends on today | opens rounds up to the current date | status only |
+| K-25 review `editable` | `false` for choice fields | Kotlin couldn't correct a choice; the hub can (docs-and-plan#347) | `editable` ignored; tests/forms/test_responses.py covers it |
 
 ## Recording again
 
