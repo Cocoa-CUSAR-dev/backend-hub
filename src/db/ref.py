@@ -152,27 +152,48 @@ async def constant_rows(
     table: str,
     columns: Sequence[str],
     *,
-    where: tuple[str, str] | None = None,
+    where: tuple[str, str | UUID] | None = None,
 ) -> list[dict[str, Any]]:
     """`columns` of every row of one ref table, ordered by the first column.
-    `where` = (column, value) keeps the rows whose column, as text, equals value."""
+    `where` = (column, value) keeps the rows whose column equals value.
+
+    A UUID value is compared as a uuid, so Postgres can use the column's
+    index (district.province_id, subdistrict.district_id). A str value is
+    compared to the column cast to text, which works for any column type
+    but always scans the whole table."""
     sql = f"SELECT {', '.join(_quoted(c) for c in columns)} FROM ref.{_quoted(table)}"
     params: dict[str, Any] = {}
     if where is not None:
-        sql += f" WHERE {_quoted(where[0])}::text = :value"
-        params["value"] = where[1]
+        column, value = where
+        if isinstance(value, UUID):
+            sql += f" WHERE {_quoted(column)} = CAST(:value AS uuid)"
+        else:
+            sql += f" WHERE {_quoted(column)}::text = :value"
+        params["value"] = value
     result = await session.execute(text(sql + " ORDER BY 1"), params)
     return [dict(row._mapping) for row in result]
 
 
 async def locations(
-    session: AsyncSession, *, zip_code: str | None, subdistrict_id: str | None
+    session: AsyncSession, *, zip_code: str | None, subdistrict_id: UUID | None
 ) -> list[dict[str, Any]]:
     """Subdistricts by zip code and/or id, each with its district, province
-    and a "ต.… อ.… จ.… <zip>" full name, ordered by subdistrict name."""
+    and a "ต.… อ.… จ.… <zip>" full name, ordered by subdistrict name.
+
+    Only the filters given go into the WHERE, and the id is compared as a
+    uuid, so a lookup by id uses the subdistrict primary key."""
+    conditions: list[str] = []
+    params: dict[str, Any] = {}
+    if subdistrict_id is not None:
+        conditions.append("sd.subdistrict_id = CAST(:sub_id AS uuid)")
+        params["sub_id"] = subdistrict_id
+    if zip_code is not None:
+        conditions.append("sd.zipcode = :zip_code")
+        params["zip_code"] = zip_code
+    where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
     result = await session.execute(
         text(
-            """
+            f"""
             SELECT sd.subdistrict_id, sd.subdistrict_name_th AS subdistrict_name,
                    dt.district_name_th AS district_name, pv.province_name_th AS province_name,
                    sd.zipcode AS zip_code,
@@ -185,11 +206,10 @@ async def locations(
             FROM ref.subdistrict_constant sd
             LEFT JOIN ref.district_constant dt ON dt.district_id = sd.district_id
             LEFT JOIN ref.province_constant pv ON pv.province_id = dt.province_id
-            WHERE (CAST(:sub_id AS text) IS NULL OR sd.subdistrict_id::text = :sub_id)
-              AND (CAST(:zip_code AS text) IS NULL OR sd.zipcode = :zip_code)
+            {where}
             ORDER BY sd.subdistrict_name_th
             """
         ),
-        {"zip_code": zip_code, "sub_id": subdistrict_id},
+        params,
     )
     return [dict(row._mapping) for row in result]
