@@ -128,8 +128,26 @@ async def seed(db: asyncpg.Connection, n_users: int, n_tasks: int) -> None:
         )
         tasks.append({"task_id": str(task_id), "form_id": str(form_id), "handler": HANDLER})
 
+    # Accounts with no LINE account yet, for /auth/line/link.
+    unlinked = []
+    for i in range(min(n_users, 50)):
+        username = f"{PREFIX}-new-{i}"
+        user_id = await db.fetchval(
+            "INSERT INTO auth.user_account (username, password_hash) VALUES ($1, $2)"
+            " RETURNING user_id",
+            username,
+            hashed,
+        )
+        await db.execute(
+            "INSERT INTO auth.user_role (user_id, role_id) VALUES ($1, $2)", user_id, role_id
+        )
+        unlinked.append(username)
+
     OUT.write_text(
-        json.dumps({"password": password, "users": users, "tasks": tasks}, indent=2),
+        json.dumps(
+            {"password": password, "users": users, "unlinked": unlinked, "tasks": tasks},
+            indent=2,
+        ),
         encoding="utf-8",
     )
     print(f"seeded {len(users)} linked farmers and {len(tasks)} tasks -> {OUT}")

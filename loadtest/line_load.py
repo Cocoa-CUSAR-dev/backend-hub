@@ -8,11 +8,13 @@ stub, and the time that counts is when the reply reaches "LINE".
     python loadtest/line_load.py chat  --users 20 --rounds 3
     python loadtest/line_load.py slow  --users 10
     python loadtest/line_load.py liff  --users 20 --rounds 5
-    python loadtest/line_load.py cron
+    python loadtest/line_load.py cron  --reset-db <DSN>
+    python loadtest/line_load.py burst --users 30
 
 --api / --stub default to 127.0.0.1:8766 / :8900. The channel secret, cron
 secret and service key come from LINE_CHANNEL_SECRET, CRON_SECRET and
-CHATBOT_SERVICE_KEY (the target's own values).
+CHATBOT_SERVICE_KEY (the target's own values), plus VERCEL_BYPASS for a
+protected preview. Each run is logged in loadtest/runs-line/.
 """
 
 import argparse
@@ -26,7 +28,9 @@ import re
 import time
 import uuid
 from collections import defaultdict
+from datetime import UTC, datetime
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -280,12 +284,13 @@ async def liff(args, api, stub, seeded) -> None:
             "POST /auth/line/login",
             api.post("/api/v1/auth/line/login", json={"id_token": id_token}),
         )
-        link = {
-            "id_token": id_token,
-            "username": user["username"],
-            "password": seeded["password"],
-        }
-        await _timed("POST /auth/line/link", api.post("/api/v1/auth/line/link", json=link))
+        if index < len(seeded["unlinked"]):
+            link = {
+                "id_token": f"stub:U{uuid.uuid4().hex}",
+                "username": seeded["unlinked"][index],
+                "password": seeded["password"],
+            }
+            await _timed("POST /auth/line/link", api.post("/api/v1/auth/line/link", json=link))
         if login is None or login.status_code != 200:
             return
         ours = {"Authorization": f"Bearer {login.json()['access_token']}"}
@@ -313,11 +318,17 @@ async def cron(args, api, stub, seeded) -> None:
     async def reminders(name: str) -> int:
         await stub.refresh()
         before = len(stub.records)
+        queries = await _queries(args.reset_db, reset=True)
         await _timed(name, api.get("/internal/cron/reminders", headers=auth))
+        queries = await _queries(args.reset_db)
         await stub.refresh()
-        sent = [r for r in stub.records[before:] if r["kind"] == "multicast"]
-        count = sum(len(r["payload"]["to"]) for r in sent)
-        NOTES.append(f"{name}: {len(sent)} multicast calls, {count} recipients")
+        calls = [r for r in stub.records[before:] if r["kind"] == "multicast"]
+        count = sum(len(r["payload"]["to"]) for r in calls if not r["failed"])
+        failed = sum(1 for r in calls if r["failed"])
+        NOTES.append(
+            f"{name}: {len(calls)} multicast calls ({failed} failed), {count} messages delivered"
+            + ("" if queries is None else f", {queries} database statements")
+        )
         return count
 
     await stub.configure(line_error_rate=1.0)
@@ -326,22 +337,18 @@ async def cron(args, api, stub, seeded) -> None:
     await reminders("reminders, retry")
     await reminders("reminders, already sent")
     if args.reset_db:
-        import asyncpg
-
-        db = await asyncpg.connect(args.reset_db)
-        try:
-            await db.execute(
-                "DELETE FROM notify.reminder_log WHERE task_id = ANY($1::uuid[])",
-                [t["task_id"] for t in seeded["tasks"]],
-            )
-        finally:
-            await db.close()
+        await _clear_log(args.reset_db, seeded)
+        await stub.configure(line_fail_every=2)
+        await reminders("reminders, every 2nd call fails")
+        await stub.configure(line_fail_every=0)
+        await reminders("reminders, after partial failure")
+        await _clear_log(args.reset_db, seeded)
         await stub.configure(line_delay=1.0)
         a, b = await asyncio.gather(
             reminders("reminders, overlap A"), reminders("reminders, overlap B")
         )
         await stub.configure(line_delay=0.1)
-        NOTES.append(f"two overlapping runs sent {max(a, b)} messages in total")
+        NOTES.append(f"two overlapping runs delivered {max(a, b)} messages in total")
     await _timed(
         "pause-idle-conversations", api.get("/internal/cron/pause-idle-conversations", headers=auth)
     )
@@ -355,6 +362,70 @@ async def cron(args, api, stub, seeded) -> None:
                 "/service/notifications", json={"user_ids": ids[:size], "message": "t"}, headers=key
             ),
         )
+
+
+async def _clear_log(dsn: str, seeded: dict) -> None:
+    """Forgets that today's reminders were sent, for the seeded tasks only."""
+    import asyncpg
+
+    db = await asyncpg.connect(dsn)
+    try:
+        await db.execute(
+            "DELETE FROM notify.reminder_log WHERE task_id = ANY($1::uuid[])",
+            [t["task_id"] for t in seeded["tasks"]],
+        )
+    finally:
+        await db.close()
+
+
+async def _queries(dsn: str | None, *, reset: bool = False) -> int | None:
+    """Statements run since the last reset, from pg_stat_statements; None when
+    there is no DSN or the extension isn't available."""
+    if not dsn:
+        return None
+    import asyncpg
+
+    db = await asyncpg.connect(dsn)
+    try:
+        await db.execute("CREATE EXTENSION IF NOT EXISTS pg_stat_statements")
+        if reset:
+            await db.execute("SELECT pg_stat_statements_reset()")
+            return 0
+        return await db.fetchval(
+            "SELECT coalesce(sum(calls), 0)::int FROM pg_stat_statements"
+            " WHERE query NOT ILIKE '%pg_stat_statements%'"
+        )
+    except asyncpg.PostgresError:
+        return None
+    finally:
+        await db.close()
+
+
+async def burst(args, api, stub, seeded) -> None:
+    """The reminder goes out and everyone it reached answers at once."""
+    auth = {"Authorization": f"Bearer {os.environ['CRON_SECRET']}"}
+    await _timed("reminders", api.get("/internal/cron/reminders", headers=auth))
+
+    async def one(index: int, user: dict) -> None:
+        farmer = Farmer(api, stub, user["line_user_id"])
+        await _conversation(farmer, seeded["tasks"][index % len(seeded["tasks"])], "2026-01-15")
+
+    await asyncio.gather(*(one(i, u) for i, u in enumerate(seeded["users"][: args.users])))
+
+
+def write_log(args, seconds: float, body: str) -> None:
+    """One file per run plus a line in the index. Only the target's host name is
+    recorded: no secret, token or password."""
+    folder = Path(__file__).with_name("runs-line")
+    folder.mkdir(exist_ok=True)
+    now = datetime.now(UTC)
+    name = f"{now:%Y-%m-%dT%H%M%SZ}-{args.scenario}.md"
+    host = urlsplit(args.api).hostname
+    title = f"{args.scenario}: {args.users} users, {seconds:.0f} s, {host}"
+    (folder / name).write_text(f"## {title}\n\n{body}\n", encoding="utf-8", newline="\n")
+    with (folder / "LOG.md").open("a", encoding="utf-8", newline="\n") as log:
+        errors = sum(ERRORS.values())
+        log.write(f"- {now:%Y-%m-%d %H:%M} UTC, {title}, {errors} errors: [{name}]({name})\n")
 
 
 def _percentile(values: list[float], q: float) -> float:
@@ -379,24 +450,33 @@ async def run(args) -> None:
     seeded = json.loads(SEEDED.read_text(encoding="utf-8"))
     stub = Stub(args.stub)
     limits = httpx.Limits(max_connections=500)
-    async with httpx.AsyncClient(base_url=args.api, timeout=120, limits=limits) as api:
+    # A Vercel preview behind Vercel Authentication needs its bypass secret.
+    bypass = os.environ.get("VERCEL_BYPASS")
+    headers = {"x-vercel-protection-bypass": bypass} if bypass else {}
+    async with httpx.AsyncClient(
+        base_url=args.api, timeout=120, limits=limits, headers=headers
+    ) as api:
         started = time.monotonic()
-        await {"chat": chat, "slow": slow, "liff": liff, "cron": cron}[args.scenario](
-            args, api, stub, seeded
-        )
+        scenarios = {"chat": chat, "slow": slow, "liff": liff, "cron": cron, "burst": burst}
+        await scenarios[args.scenario](args, api, stub, seeded)
     await stub.client.aclose()
-    print(f"## {args.scenario}: {args.users} users, {time.monotonic() - started:.0f} s\n")
-    print(report())
+    seconds = time.monotonic() - started
+    body = report()
+    write_log(args, seconds, body)
+    print(f"## {args.scenario}: {args.users} users, {seconds:.0f} s\n")
+    print(body)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("scenario", choices=["chat", "slow", "liff", "cron"])
+    parser.add_argument("scenario", choices=["chat", "slow", "liff", "cron", "burst"])
     parser.add_argument("--api", default="http://127.0.0.1:8766")
     parser.add_argument("--stub", default="http://127.0.0.1:8900")
     parser.add_argument("--users", type=int, default=20)
     parser.add_argument("--rounds", type=int, default=2)
-    parser.add_argument("--reset-db", help="cron: DSN, to clear the send log and overlap two runs")
+    parser.add_argument(
+        "--reset-db", help="cron: DSN, to clear the send log, overlap runs and count statements"
+    )
     asyncio.run(run(parser.parse_args()))
 
 

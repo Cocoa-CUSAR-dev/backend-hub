@@ -26,6 +26,7 @@ cold start on a deployment are not done.
 | F6 | With a hanging LLM the diary arrives after ~66 s, inside the webhook request (20 s x 3 attempts) | slow scenario; compare with the Vercel function limit | Medium |
 | F7 | Events in one delivery are handled one after another | 5 events: replies at 0.3, 0.65, 0.96, 1.27, 1.56 s | Low |
 | F8 | A text question without a `field_validation_rule` accepts anything, and only the final confirm rejects it | seen while building the seed; not a performance issue | To check |
+| F9 | A burst of confirms can exhaust the database pool (5 + 10): answers are not saved and events fail. Likely because a confirm holds one connection (the conversation lock) while `submit_task` asks for a second | reminder burst: 30 farmers failed in two of two runs (13-14 confirms not saved, `QueuePool limit ... timed out`); 100 farmers: 28 not saved; 10, 14, 20 and one 40-farmer run were clean, so it depends on timing | High |
 
 How much F1 costs on Linux (Vercel) is not measured; loading the certificate store is usually
 much cheaper there than on Windows.
@@ -55,10 +56,20 @@ deployment; the verdicts below are the local run, for orientation only.
 
 - Vercel preview + Neon, and cold start on a deployment.
 - Calibration against a real LINE test channel and a real LLM.
-- `/auth/line/link` success: the seeded accounts are already linked, so every call ends in 409
-  after the password and token checks.
-- The reminder-burst scenario as its own run; the 30-farmer chat run is the closest.
-- Query counts per recipient, and partial failure of only some multicast chunks.
+- Query plans or per-statement timings.
+
+## Second round (same day)
+
+Statement counts, partial multicast failure, successful `/auth/line/link` and the reminder
+burst. Per-run logs: [runs-line/LOG.md](runs-line/LOG.md).
+
+- One reminder run for 600 farmers and 3 tasks: 1,838 database statements, about one per
+  message; a run with nothing to send: 27.
+- When every 2nd multicast call fails (3 of 6), the next run sends only the 300 messages
+  that had failed.
+- `/auth/line/link`: 18 of 20 succeeded, p50 15.6 s; the 2 failures and 5 on
+  `/auth/line/login` were HTTP 500 (`httpx.ConnectTimeout`, F1).
+- Reminder burst: see F9.
 
 ## Results
 

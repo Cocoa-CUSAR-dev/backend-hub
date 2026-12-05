@@ -16,6 +16,7 @@ import json
 import os
 import random
 import time
+from itertools import count
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
@@ -28,9 +29,11 @@ CONFIG = {
         ("line_error_rate", 0.0),
         ("llm_delay", 1.0),
         ("llm_error_rate", 0.0),
+        ("line_fail_every", 0),  # every Nth LINE send fails (0 = none)
     )
 }
 RECORDS: list[dict] = []
+SENDS = count(1)
 
 
 async def _behave(service: str) -> JSONResponse | None:
@@ -48,6 +51,9 @@ def _record(kind: str, payload: dict, failed: bool) -> None:
 async def message(kind: str, request: Request):
     payload = await request.json()
     failure = await _behave("line")
+    every = int(CONFIG["line_fail_every"])
+    if every and next(SENDS) % every == 0:
+        failure = JSONResponse({"message": "stub failure"}, status_code=500)
     _record(kind, payload, failure is not None)
     if failure:
         return failure
@@ -97,6 +103,8 @@ async def completions(request: Request):
 
 @app.post("/_config")
 async def configure(request: Request):
+    global SENDS
+    SENDS = count(1)
     CONFIG.update({k: float(v) for k, v in (await request.json()).items() if k in CONFIG})
     return CONFIG
 

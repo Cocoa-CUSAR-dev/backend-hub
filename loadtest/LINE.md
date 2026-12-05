@@ -6,7 +6,7 @@ Tests the webhook and chat, LIFF routes, and cron jobs, with a fake LINE and a f
 |---|---|
 | `line_stub.py` | fake LINE Messaging API, ID-token check and OpenAI-style LLM; records every call |
 | `seed_line.py` | linked farmers, open tasks, due reminder schedules; `--cleanup` removes them |
-| `line_load.py` | scenarios `chat`, `slow`, `liff`, `cron`; prints a Markdown table |
+| `line_load.py` | scenarios `chat`, `slow`, `liff`, `cron`, `burst`; prints a Markdown table and logs each run in `runs-line/` (commit them) |
 
 **Never run this against a database with real farmers**: the reminder job messages every
 linked account, and `LINE_API_BASE_URL` is the only thing keeping it off real LINE.
@@ -40,6 +40,8 @@ python loadtest/seed_line.py --db <same DSN> --cleanup
 Deploy the stub somewhere the preview can reach, create a Neon branch **with no real LINE
 accounts** (delete `auth.line_identity` rows on the branch first), set the variables above on
 the preview only, and seed with `--not-production`. A preview behind Vercel Authentication
-also needs its protection off or a bypass; `line_load.py` doesn't send a bypass header yet.
+also needs `VERCEL_BYPASS` set to its Protection Bypass for Automation secret.
+Statement counts (`cron --reset-db`) need `pg_stat_statements` (on Neon it can be created;
+locally, start Postgres with `-c shared_preload_libraries=pg_stat_statements`).
 
 Results: [REPORT-LINE-2026-12-05.md](REPORT-LINE-2026-12-05.md).
