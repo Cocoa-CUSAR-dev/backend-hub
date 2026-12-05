@@ -20,3 +20,7 @@
 - 2026-12-05 19:42 UTC, cron: 100 users, 65 s, backend-hub-git-feat-line-loadtest-env-cocoa-cusar-dev.vercel.app, 0 errors: [2026-12-05T194231Z-cron.md](2026-12-05T194231Z-cron.md)
 - 2026-12-05 19:44 UTC, cron: 100 users, 70 s, backend-hub-git-feat-line-loadtest-env-cocoa-cusar-dev.vercel.app, 0 errors: [2026-12-05T194437Z-cron.md](2026-12-05T194437Z-cron.md)
 - 2026-12-05 20:07 UTC, chat: 1 users, 32 s, backend-hub-git-feat-line-loadtest-env-cocoa-cusar-dev.vercel.app, 0 errors: [2026-12-05T200708Z-chat.md](2026-12-05T200708Z-chat.md)
+- 2026-12-05 20:32 UTC, buttons: 10 users, 72 s, backend-hub-git-feat-line-loadtest-env-cocoa-cusar-dev.vercel.app, 0 errors: [2026-12-05T203211Z-buttons.md](2026-12-05T203211Z-buttons.md)
+- 2026-12-05 20:35 UTC, chat: 30 users, 171 s, backend-hub-git-feat-line-loadtest-env-cocoa-cusar-dev.vercel.app, 0 errors: [2026-12-05T203519Z-chat.md](2026-12-05T203519Z-chat.md)
+- 2026-12-05 20:36 UTC, liff: 1 users, 10 s, backend-hub-git-feat-line-loadtest-env-cocoa-cusar-dev.vercel.app, 0 errors: [2026-12-05T203610Z-liff.md](2026-12-05T203610Z-liff.md)
+- 2026-12-05 20:39 UTC, liff: 20 users, 30 s, backend-hub-git-feat-line-loadtest-env-cocoa-cusar-dev.vercel.app, 1 errors: [2026-12-05T203957Z-liff.md](2026-12-05T203957Z-liff.md)

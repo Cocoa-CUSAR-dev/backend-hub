@@ -34,15 +34,15 @@ burst before it had sent that day's reminders). The 19:44 run replaces it.
 | Target (p95) | Preview result | Verdict |
 |---|---|---|
 | Webhook response under 1 s | warm 0.3-0.4 s; first message after a new start 5.8-6.5 s; some steps 3.6-4.2 s with 30 farmers | Not met |
-| Reply without the LLM under 3 s (30 farmers) | most steps 0.4-1.1 s; confirm 4.4-4.6 s; "เริ่ม" 7.0-7.9 s | Not met for confirm and "เริ่ม" |
+| Reply without the LLM under 3 s (30 farmers) | most steps 0.4-1.1 s; confirm 4.4-4.6 s; "เริ่ม" 7.0-7.9 s, but 2.1 s in a later warm run | Not met for confirm; "เริ่ม" only when instances are starting |
 | Reply with the LLM under 8 s | free text 1.8, 8.3 and 6.0 s in three runs | Not met in 1 of 3 runs |
 | Diary push under 20 s | 6.3-7.6 s (100 farmers at once: 6.5 s) | Met |
 | First webhook after 15+ min idle: reply under 5 s | ack 6.1 s, reply 7.4 s (one sample, over 20 min idle) | Not met |
-| LIFF task list under 1 s (20 farmers) | warm 0.7-0.8 s; first run 1.1 s with a LINE token | Met when warm |
-| LIFF start and LINE sign-in under 3 s | warm: start 1.0 s, sign-in 1.3 s; first run sign-in 6.8 s | Met when warm |
+| LIFF task list under 1 s (20 farmers) | warm 0.7-0.8 s; first run 1.1 s with a LINE token | Met when warm; 1.02 s with 50 tasks and a LINE token |
+| LIFF start and LINE sign-in under 3 s | warm: start 1.0 s, sign-in 1.3 s; first run sign-in 6.8 s, and 6.4 s for 20 arriving together after a one-farmer warm-up | Not met for sign-in when many arrive |
 | One reminder run for 2,000 farmers under 30 s | not run on the preview (100 farmers: about 1.5 s warm) | Not measured |
 | Duplicate messages or saved answers: none | redelivered event handled again (F3); two overlapping reminder runs sent 458 messages for 229 (F4) | Not met |
-| Errors under 1% | none, apart from 20 expected 409s when `/auth/line/link` was run a second time | Met |
+| Errors under 1% | none, apart from 20 expected 409s when `/auth/line/link` was run a second time, and one unexplained HTTP 500 on `/auth/line/link` (50-task run) | Met |
 
 ### Cold start
 
@@ -103,7 +103,22 @@ sent none; with every 2nd call failing, 153 were sent and the next run sent the 
   about one database statement per message, so thousands of messages could approach 30 s. This
   is an estimate; 2,000 farmers has not been run on the preview.
 
-## More coverage (local only so far)
+## Later preview runs (2026-12-05, after the ones above)
+
+Reply times here are corrected by the driver itself.
+
+- **Warm `chat`, 30 farmers**, straight after another run: reply p95 "เริ่ม" 2.1 s, free text
+  1.7 s, confirm 4.4 s, diary 6.3 s. So the slow "เริ่ม" of the earlier runs goes with instances
+  starting (inferred, not confirmed); the slow confirm does not and stays.
+- **`buttons`, 10 farmers** (edit, cancel, multi-choice): no errors. Reply p95 under 1.4 s apart
+  from confirm (4.7 s) and "เริ่ม" on a fresh deployment (6.9 s).
+- **50 open tasks, 20 farmers** (`liff`): task list p95 0.87 s with our token and 1.02 s with a
+  LINE token (3 tasks, warm: 0.7 and 0.8 s); start 1.3 s. Sign-in 6.4 s. One of 20
+  `/auth/line/link` calls returned HTTP 500; its cause was not looked up.
+- **Slowest queries** (`buttons`, `chat`, `liff`): every statement averaged under 2 ms. No slow
+  query at this data size.
+
+## More coverage (local)
 
 Full migrated schema, one uvicorn worker, laptop.
 
@@ -167,7 +182,7 @@ are above; these are the local run, for orientation only.
 
 ## Not measured
 
-- One reminder run for 2,000 farmers on the preview.
+- One reminder run for 2,000 farmers on the preview (decided not to run it).
 - Calibration against a real LINE test channel and a real LLM.
 - Query plans or per-statement timings.
 
