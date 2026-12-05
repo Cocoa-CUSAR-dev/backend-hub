@@ -49,11 +49,35 @@ class Stub:
         self.records: list[dict] = []
         self.cursor = 0
         self.lock = asyncio.Lock()
+        # Stub clock minus this machine's clock, taken off every record's time.
+        self.offset = 0.0
+
+    async def calibrate(self, samples: int = 5) -> None:
+        """Reply and push times compare two clocks, so measure how far apart they are."""
+        found = []
+        for _ in range(samples):
+            token = uuid.uuid4().hex
+            before = time.time()
+            await self.client.post(
+                "/v2/bot/message/reply", json={"replyToken": token, "messages": []}
+            )
+            after = time.time()
+            record = await self.wait("replyToken", token)
+            if record is not None:
+                # wait() already took the current offset (0) off.
+                found.append((after - before, record["at"] - (before + after) / 2))
+        if found:
+            # The quickest round trip gives the tightest estimate.
+            self.offset = min(found)[1]
+            for record in self.records:
+                record["at"] -= self.offset
 
     async def refresh(self) -> None:
         async with self.lock:
             data = (await self.client.get("/_records", params={"since": self.cursor})).json()
             self.cursor = data["next"]
+            for record in data["records"]:
+                record["at"] -= self.offset
             self.records += data["records"]
 
     async def wait(self, key: str, value: str, after: int = 0) -> dict | None:
@@ -459,6 +483,8 @@ async def run(args) -> None:
     async with httpx.AsyncClient(
         base_url=args.api, timeout=120, limits=limits, headers=headers
     ) as api:
+        await stub.calibrate()
+        NOTES.append(f"stub clock minus this machine's: {stub.offset * 1000:+,.0f} ms (corrected)")
         started = time.monotonic()
         scenarios = {"chat": chat, "slow": slow, "liff": liff, "cron": cron, "burst": burst}
         await scenarios[args.scenario](args, api, stub, seeded)
