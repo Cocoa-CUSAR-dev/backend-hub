@@ -331,6 +331,9 @@ async def cron(args, api, stub, seeded) -> None:
         )
         return count
 
+    # An earlier burst or cron run today leaves nothing to send, so forget it first.
+    if args.reset_db:
+        await _clear_log(args.reset_db, seeded)
     await stub.configure(line_error_rate=1.0)
     await reminders("reminders, LINE failing")
     await stub.configure(line_error_rate=0.0)
