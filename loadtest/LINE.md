@@ -35,6 +35,11 @@ python loadtest/line_load.py chat --users 20
 python loadtest/seed_line.py --db <same DSN> --cleanup
 ```
 
+Scenarios: `chat`, `buttons` (edit, cancel, multi-choice), `slow`, `liff`, `cron`, `burst`.
+`--query-stats <DSN>` lists the statements that took the most time. `seed_line.py --tasks N`
+sets the number of open tasks and reminder schedules. A server that was running before a seed
+caches the handler list: restart or redeploy it.
+
 ## Against a Vercel preview
 
 Deploy the stub somewhere the preview can reach, create a Neon branch **with no real LINE

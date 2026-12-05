@@ -216,6 +216,74 @@ async def chat(args, api, stub, seeded) -> None:
     await _duplicates(api, stub, seeded)
 
 
+async def _to_confirm(farmer: Farmer, task: dict) -> str:
+    """เริ่ม -> pick a task -> two answers; returns the confirmation summary."""
+    await farmer.say("start keyword", farmer.text("เริ่ม"))
+    start = f"start:{task['task_id']}:{task['form_id']}:{task['handler']}"
+    reply = await farmer.say("start task", farmer.postback(start))
+    if offer := _data(reply, "start_autofill:no"):
+        reply = await farmer.say("decline autofill", farmer.postback(offer))
+    await farmer.say("answer number", farmer.text("12.5"))
+    return await farmer.say("answer date", farmer.text("2026-01-15"))
+
+
+async def buttons(args, api, stub, seeded) -> None:
+    """The buttons the chat scenario doesn't press: edit, cancel and multi-choice."""
+    choice_task = seeded.get("choice_task")
+
+    async def one(index: int, user: dict) -> None:
+        farmer = Farmer(api, stub, user["line_user_id"])
+        task = seeded["tasks"][index % len(seeded["tasks"])]
+
+        reply = await _to_confirm(farmer, task)
+        if edit := _data(reply, "edit"):
+            picker = await farmer.say("edit", farmer.postback(edit))
+            if pick := _data(picker, "edit_pick"):
+                await farmer.say("edit pick", farmer.postback(pick))
+                reply = await farmer.say("edited answer", farmer.text("13"))
+                if confirm := _data(reply, "confirm"):
+                    await _confirm(farmer, confirm, "confirm", "push: diary")
+                else:
+                    ERRORS["edit: no confirm button"] += 1
+            else:
+                ERRORS["edit: nothing to pick"] += 1
+        else:
+            ERRORS["edit: no button"] += 1
+
+        reply = await _to_confirm(farmer, task)
+        if cancel := _data(reply, "cancel"):
+            await farmer.say("cancel", farmer.postback(cancel))
+        else:
+            ERRORS["cancel: no button"] += 1
+
+        if choice_task is None:
+            ERRORS["multi-choice: seed again to get the task"] += 1
+            return
+        start = "start:{task_id}:{form_id}:{handler}".format(**choice_task)
+        reply = await farmer.say("start choice task", farmer.postback(start))
+        if offer := _data(reply, "start_autofill:no"):
+            reply = await farmer.say("decline autofill", farmer.postback(offer))
+        toggles = list(dict.fromkeys(re.findall(r'"data": "(multi_toggle:[^"]*)"', reply)))
+        if len(toggles) < 2:
+            ERRORS["multi-choice: no picker"] += 1
+            return
+        for data in toggles[:2]:
+            reply = await farmer.say("multi toggle", farmer.postback(data))
+        done = _data(reply, "multi_done")
+        reply = await farmer.say("multi done", farmer.postback(done)) if done else ""
+        if not (confirm := _data(reply, "confirm")):
+            ERRORS["multi-choice: no confirm button"] += 1
+            return
+        # One row per ticked choice. A "done" button only follows when more can be added.
+        reply = await farmer.say("confirm choices", farmer.postback(confirm))
+        if finish := _data(reply, "finish_multi"):
+            await farmer.say("finish multi", farmer.postback(finish))
+        elif "บันทึกข้อมูลเรียบร้อย" not in reply:
+            ERRORS["multi-choice: not saved"] += 1
+
+    await asyncio.gather(*(one(i, u) for i, u in enumerate(seeded["users"][: args.users])))
+
+
 async def _batch(args, api, stub, seeded) -> None:
     """Five events in one delivery: are they handled one after another?"""
     farmer = Farmer(api, stub, seeded["users"][0]["line_user_id"])
@@ -405,6 +473,32 @@ async def _clear_log(dsn: str, seeded: dict) -> None:
         await db.close()
 
 
+async def _slowest(dsn: str, *, reset: bool = False) -> list[str]:
+    """The statements that took the most time since the reset, from pg_stat_statements."""
+    import asyncpg
+
+    db = await asyncpg.connect(dsn)
+    try:
+        await db.execute("CREATE EXTENSION IF NOT EXISTS pg_stat_statements")
+        if reset:
+            await db.execute("SELECT pg_stat_statements_reset()")
+            return []
+        rows = await db.fetch(
+            "SELECT calls, mean_exec_time, total_exec_time, query FROM pg_stat_statements"
+            " WHERE query NOT ILIKE '%pg_stat_statements%'"
+            " ORDER BY total_exec_time DESC LIMIT 8"
+        )
+        return [
+            f"query: {r['calls']} calls, mean {r['mean_exec_time']:.1f} ms,"
+            f" total {r['total_exec_time']:.0f} ms: `{' '.join(r['query'].split())[:160]}`"
+            for r in rows
+        ]
+    except asyncpg.PostgresError as exc:
+        return [f"query statistics unavailable: {type(exc).__name__}"]
+    finally:
+        await db.close()
+
+
 async def _queries(dsn: str | None, *, reset: bool = False) -> int | None:
     """Statements run since the last reset, from pg_stat_statements; None when
     there is no DSN or the extension isn't available."""
@@ -486,8 +580,19 @@ async def run(args) -> None:
         await stub.calibrate()
         NOTES.append(f"stub clock minus this machine's: {stub.offset * 1000:+,.0f} ms (corrected)")
         started = time.monotonic()
-        scenarios = {"chat": chat, "slow": slow, "liff": liff, "cron": cron, "burst": burst}
+        scenarios = {
+            "chat": chat,
+            "buttons": buttons,
+            "slow": slow,
+            "liff": liff,
+            "cron": cron,
+            "burst": burst,
+        }
+        if args.query_stats:
+            await _slowest(args.query_stats, reset=True)
         await scenarios[args.scenario](args, api, stub, seeded)
+        if args.query_stats:
+            NOTES.extend(await _slowest(args.query_stats))
     await stub.client.aclose()
     seconds = time.monotonic() - started
     body = report()
@@ -498,11 +603,12 @@ async def run(args) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("scenario", choices=["chat", "slow", "liff", "cron", "burst"])
+    parser.add_argument("scenario", choices=["chat", "buttons", "slow", "liff", "cron", "burst"])
     parser.add_argument("--api", default="http://127.0.0.1:8766")
     parser.add_argument("--stub", default="http://127.0.0.1:8900")
     parser.add_argument("--users", type=int, default=20)
     parser.add_argument("--rounds", type=int, default=2)
+    parser.add_argument("--query-stats", help="DSN: list the statements that took the most time")
     parser.add_argument(
         "--reset-db", help="cron: DSN, to clear the send log, overlap runs and count statements"
     )

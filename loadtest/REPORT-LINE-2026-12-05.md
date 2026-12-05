@@ -86,6 +86,39 @@ sent none; with every 2nd call failing, 153 were sent and the next run sent the 
 2. Confirm and "เริ่ม" under load (#369, #368), then cold start, which has no issue yet.
 3. Duplicates (#371, #372).
 
+## Behaviour and limits
+
+- **The webhook returns 200 before the event is processed**: on the warm preview the ack takes
+  about 0.3 s and the reply reaches the stub later.
+- **Reply token (about 60 s)**: the slowest reply measured, with a hanging LLM, was about 20 s,
+  so it stays inside. The diary takes about 63 s in that case but is a push, which needs no token.
+- **Sign-in attempt limit** (backend-hub#47): only wrong passwords are counted (10 per login name
+  in 15 minutes, on password sign-in and `/line/link`). LINE ID-token sign-in is not counted, so
+  repeated calls with valid credentials are not affected.
+- **Timeouts**: cron-job.org closes a request after 30 s
+  ([FAQ](https://cron-job.org/en/faq/)). Vercel functions with Fluid compute default to 300 s
+  ([limits](https://vercel.com/docs/functions/limitations)); this project's own setting was not
+  checked. The reminder caller is therefore the tighter limit.
+- **Reminder run against 30 s**: about 1.5 s warm for 229 messages on the preview. A run costs
+  about one database statement per message, so thousands of messages could approach 30 s. This
+  is an estimate; 2,000 farmers has not been run on the preview.
+
+## More coverage (local only so far)
+
+Full migrated schema, one uvicorn worker, laptop.
+
+- **Edit, cancel and multi-choice** (`buttons`, 5 farmers): all worked, replies p95 under 1.3 s
+  apart from one confirm of 20 s on a freshly started server (like F2). Ticking 2 choices saved
+  2 rows for each farmer.
+- **3 against 50 open tasks** (`liff`, 10 farmers): task list p50 1.8 s and 1.4 s with our token,
+  3.1 s and 2.9 s with a LINE token. No growth visible; laptop times are dominated by F1.
+- **50 reminder schedules, 20 farmers**: one run sends 50 multicast calls with 2,052 database
+  statements and takes about 7-13 s; two overlapping runs took 58 s each, beyond the 30 s caller
+  timeout, and sent everything twice.
+- **Slowest queries** (`--query-stats`, `buttons` and `liff`): every statement averaged 2 ms or
+  less; the largest totals were conversation and response inserts and the form definition select.
+  No slow query was found at this data size.
+
 ## Local setup
 
 - backend-hub `dev` (f0a529c) plus this branch, one uvicorn worker, Windows 11 laptop.

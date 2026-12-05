@@ -27,9 +27,11 @@ import bcrypt
 OUT = Path(__file__).with_name("line_users.json")
 PREFIX = "loadtest-line"
 HANDLER = "loadtest_line_answers"
+# A multiple-submit form with one OPTION question: LINE asks it with the multi-choice picker.
+CHOICE_HANDLER = "loadtest_line_choices"
 
 
-async def _register_handler(db: asyncpg.Connection) -> None:
+async def _register_handler(db: asyncpg.Connection, handler: str) -> None:
     """The migrated schema (V30) describes each handler; the test schema
     (tests/resources/schema.sql) has only the name."""
     migrated = await db.fetchval(
@@ -42,8 +44,48 @@ async def _register_handler(db: asyncpg.Connection) -> None:
         values += ", 'agriculture', $1, 'load test', 'load test', 'garden', 'daily'"
     await db.execute(
         f"INSERT INTO form.handler_registry ({columns}) VALUES ({values}) ON CONFLICT DO NOTHING",
-        HANDLER,
+        handler,
     )
+
+
+async def _seed_choice_task(db: asyncpg.Connection) -> dict:
+    # The chat loads a field's choices from ref.<field minus _id>_constant.
+    await db.execute(
+        "CREATE TABLE IF NOT EXISTS ref.lt_choice_constant ("
+        " lt_choice_id uuid DEFAULT gen_random_uuid() PRIMARY KEY, lt_choice_name varchar)"
+    )
+    await db.execute(
+        "INSERT INTO ref.lt_choice_constant (lt_choice_name)"
+        " SELECT 'ตัวเลือก ' || n FROM generate_series(1, 4) n"
+    )
+    await db.execute(
+        f"CREATE TABLE IF NOT EXISTS agriculture.{CHOICE_HANDLER} ("
+        " answer_id uuid DEFAULT gen_random_uuid() PRIMARY KEY, lt_choice_id uuid)"
+    )
+    await _register_handler(db, CHOICE_HANDLER)
+    task_id = await db.fetchval(
+        "INSERT INTO form.task (title, open_at)"
+        " VALUES ($1, now() - interval '1 day') RETURNING task_id",
+        f"{PREFIX} choices",
+    )
+    form_id = await db.fetchval(
+        "INSERT INTO form.task_form (task_id, title, handler, is_multiple_submit)"
+        " VALUES ($1, 'เลือกกิจกรรม', $2, true) RETURNING form_id",
+        task_id,
+        CHOICE_HANDLER,
+    )
+    section_id = await db.fetchval(
+        "INSERT INTO form.section (form_id, title, sort_order)"
+        " VALUES ($1, 'กิจกรรม', 1) RETURNING section_id",
+        form_id,
+    )
+    await db.execute(
+        "INSERT INTO form.question"
+        " (section_id, field_name, input_type, is_mandatory, label, sort_order)"
+        " VALUES ($1, 'lt_choice_id', 'OPTION', true, 'กิจกรรมที่ทำ', 0)",
+        section_id,
+    )
+    return {"task_id": str(task_id), "form_id": str(form_id), "handler": CHOICE_HANDLER}
 
 
 async def seed(db: asyncpg.Connection, n_users: int, n_tasks: int) -> None:
@@ -52,7 +94,7 @@ async def seed(db: asyncpg.Connection, n_users: int, n_tasks: int) -> None:
         " answer_id uuid DEFAULT gen_random_uuid() PRIMARY KEY,"
         " lt_weight_kg numeric, lt_harvest_date date)"
     )
-    await _register_handler(db)
+    await _register_handler(db, HANDLER)
     role_id = await db.fetchval("SELECT role_id FROM auth.role WHERE role_name = 'farmer'")
     if role_id is None:
         sys.exit("No 'farmer' role: run the database migrations first.")
@@ -128,6 +170,8 @@ async def seed(db: asyncpg.Connection, n_users: int, n_tasks: int) -> None:
             uuid.UUID(users[0]["user_id"]),
         )
         tasks.append({"task_id": str(task_id), "form_id": str(form_id), "handler": HANDLER})
+    # Kept out of "tasks": it has no reminder, and the other scenarios don't answer it.
+    choice_task = await _seed_choice_task(db)
 
     # Accounts with no LINE account yet, for /auth/line/link.
     unlinked = []
@@ -146,7 +190,13 @@ async def seed(db: asyncpg.Connection, n_users: int, n_tasks: int) -> None:
 
     OUT.write_text(
         json.dumps(
-            {"password": password, "users": users, "unlinked": unlinked, "tasks": tasks},
+            {
+                "password": password,
+                "users": users,
+                "unlinked": unlinked,
+                "tasks": tasks,
+                "choice_task": choice_task,
+            },
             indent=2,
         ),
         encoding="utf-8",
@@ -177,8 +227,10 @@ async def cleanup(db: asyncpg.Connection) -> None:
             f"DELETE FROM auth.line_identity WHERE user_id IN ({users})",
             f"DELETE FROM auth.user_role WHERE user_id IN ({users})",
             "DELETE FROM auth.user_account WHERE username LIKE 'loadtest-line-%'",
-            f"DELETE FROM form.handler_registry WHERE handler = '{HANDLER}'",
+            f"DELETE FROM form.handler_registry WHERE handler IN ('{HANDLER}', '{CHOICE_HANDLER}')",
             f"DROP TABLE IF EXISTS agriculture.{HANDLER}",
+            f"DROP TABLE IF EXISTS agriculture.{CHOICE_HANDLER}",
+            "DROP TABLE IF EXISTS ref.lt_choice_constant",
         ):
             await db.execute(statement)
     OUT.unlink(missing_ok=True)
