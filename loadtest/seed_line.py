@@ -50,7 +50,7 @@ async def seed(db: asyncpg.Connection, n_users: int, n_tasks: int) -> None:
     await db.execute(
         f"CREATE TABLE IF NOT EXISTS agriculture.{HANDLER} ("
         " answer_id uuid DEFAULT gen_random_uuid() PRIMARY KEY,"
-        " weight_kg numeric, harvest_date date)"
+        " lt_weight_kg numeric, lt_harvest_date date)"
     )
     await _register_handler(db)
     role_id = await db.fetchval("SELECT role_id FROM auth.role WHERE role_name = 'farmer'")
@@ -79,6 +79,15 @@ async def seed(db: asyncpg.Connection, n_users: int, n_tasks: int) -> None:
         )
         users.append({"username": username, "user_id": str(user_id), "line_user_id": line_user_id})
 
+    # Without a rule the chat takes any text and only the final submit rejects it.
+    for field, kind in (("lt_weight_kg", "FLOAT"), ("lt_harvest_date", "DATE")):
+        await db.execute(
+            "INSERT INTO form.field_validation_rule (field_name, validation_rule)"
+            " VALUES ($1, $2::jsonb) ON CONFLICT DO NOTHING",
+            field,
+            json.dumps({"type": kind}),
+        )
+
     tasks = []
     for n in range(n_tasks):
         task_id = await db.fetchval(
@@ -98,7 +107,7 @@ async def seed(db: asyncpg.Connection, n_users: int, n_tasks: int) -> None:
             form_id,
         )
         for order, (field, kind, label) in enumerate(
-            [("weight_kg", "FLOAT", "น้ำหนัก (กก.)"), ("harvest_date", "DATE", "วันที่เก็บ")]
+            [("lt_weight_kg", "FLOAT", "น้ำหนัก (กก.)"), ("lt_harvest_date", "DATE", "วันที่เก็บ")]
         ):
             await db.execute(
                 "INSERT INTO form.question"
@@ -144,6 +153,7 @@ async def cleanup(db: asyncpg.Connection) -> None:
             f"DELETE FROM form.section WHERE form_id IN ({forms})",
             f"DELETE FROM form.task_form WHERE task_id IN ({tasks})",
             f"DELETE FROM form.task WHERE task_id IN ({tasks})",
+            r"DELETE FROM form.field_validation_rule WHERE field_name LIKE 'lt\_%'",
             f"DELETE FROM auth.refresh_token WHERE user_id IN ({users})",
             f"DELETE FROM auth.line_identity WHERE user_id IN ({users})",
             f"DELETE FROM auth.user_role WHERE user_id IN ({users})",

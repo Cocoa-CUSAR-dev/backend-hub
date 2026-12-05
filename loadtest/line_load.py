@@ -137,14 +137,22 @@ async def _conversation(farmer: Farmer, task: dict, date_text: str) -> None:
     if confirm is None:
         ERRORS["conversation: no confirm button"] += 1
         return
+    await _confirm(farmer, confirm, "confirm", "push: diary")
+
+
+async def _confirm(farmer: Farmer, confirm: str, step: str, push: str) -> None:
     before = len(farmer.stub.records)
     sent = time.time()
-    await farmer.say("confirm", farmer.postback(confirm))
+    reply = await farmer.say(step, farmer.postback(confirm))
+    # A rejected submit answers with the confirm button again, and no diary follows.
+    if not reply or _data(reply, "confirm"):
+        ERRORS[f"{step}: not saved"] += 1
+        return
     diary = await farmer.stub.wait("to", farmer.line_user_id, after=before)
     if diary is None:
-        ERRORS["push: diary"] += 1
+        ERRORS[push] += 1
     else:
-        TIMES["push: diary"].append(diary["at"] - sent)
+        TIMES[push].append(diary["at"] - sent)
 
 
 async def chat(args, api, stub, seeded) -> None:
@@ -244,13 +252,7 @@ async def slow(args, api, stub, seeded) -> None:
             if not _data(reply, "confirm"):
                 reply = await farmer.say("answer date", farmer.text("2026-01-15"))
             if confirm := _data(reply, "confirm"):
-                before = len(stub.records)
-                sent = time.time()
-                await farmer.say(f"{label}: confirm", farmer.postback(confirm))
-                if diary := await stub.wait("to", farmer.line_user_id, after=before):
-                    TIMES[f"push: {label}: diary"].append(diary["at"] - sent)
-                else:
-                    ERRORS[f"push: {label}: diary"] += 1
+                await _confirm(farmer, confirm, f"{label}: confirm", f"push: {label}: diary")
 
         await asyncio.gather(*(one(i, u) for i, u in enumerate(users)))
     await stub.configure(llm_delay=1.0, llm_error_rate=0.0)
@@ -339,7 +341,7 @@ async def cron(args, api, stub, seeded) -> None:
             reminders("reminders, overlap A"), reminders("reminders, overlap B")
         )
         await stub.configure(line_delay=0.1)
-        NOTES.append(f"overlapping runs counted {a} and {b} recipients (shared record window)")
+        NOTES.append(f"two overlapping runs sent {max(a, b)} messages in total")
     await _timed(
         "pause-idle-conversations", api.get("/internal/cron/pause-idle-conversations", headers=auth)
     )

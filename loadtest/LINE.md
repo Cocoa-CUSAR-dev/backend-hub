@@ -41,3 +41,5 @@ Deploy the stub somewhere the preview can reach, create a Neon branch **with no 
 accounts** (delete `auth.line_identity` rows on the branch first), set the variables above on
 the preview only, and seed with `--not-production`. A preview behind Vercel Authentication
 also needs its protection off or a bypass; `line_load.py` doesn't send a bypass header yet.
+
+Results: [REPORT-LINE-2026-12-05.md](REPORT-LINE-2026-12-05.md).

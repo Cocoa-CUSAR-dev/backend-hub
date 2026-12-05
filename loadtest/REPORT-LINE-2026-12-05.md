@@ -1,0 +1,347 @@
+# LINE load test report: 2026-12-05 (local)
+
+docs-and-plan#337. How to rerun: [LINE.md](LINE.md).
+
+**These are laptop numbers with a fake LINE and a fake LLM.** They show how the code behaves,
+not what farmers see on Vercel + Neon. The preview run, the real-service calibration and the
+cold start on a deployment are not done.
+
+## Setup
+
+- backend-hub `dev` (f0a529c) plus this branch, one uvicorn worker, Windows 11 laptop.
+- Postgres 16 in Docker with `tests/resources/schema.sql` plus the indexes from the `database`
+  migrations (not the full migrated schema).
+- Stub delays: LINE 0.1 s, LLM 1 s unless stated. 100 linked farmers, 3 open tasks.
+- Times are from sending the webhook to the reply reaching the stub.
+
+## Findings
+
+| # | Finding | Evidence | Severity |
+|---|---|---|---|
+| F1 | Every LINE send builds a new `AsyncApiClient` (and every ID-token check a new `httpx.AsyncClient`), which loads an SSL context on the event loop: ~90 ms on this laptop | With the context cached (experiment, 30 farmers): reply p50 ~5.5 s to ~1 s, follow 3.6 s to 0.3 s. LIFF (20 farmers) 141 s to 18 s; its 7 HTTP 500s (`httpx.ConnectTimeout`) gone | High |
+| F2 | The first LLM call of a process imports `litellm` on the event loop | `import litellm` took 37.5 s and 25.2 s here; first diary push ~39 s after a restart. Lazy since backend-hub#35, so it moved from start-up into a request | High (size on Vercel unknown) |
+| F3 | A redelivered LINE event is processed again (`webhookEventId` is not checked) | The same "7" delivered twice was saved as the answer to the next question | High |
+| F4 | Two overlapping reminder runs both send | 100 farmers x 3 tasks: 600 messages instead of 300; same at 600 and 2,000 farmers | Medium |
+| F5 | A hanging LLM holds a reply ~22 s although `LLM_TIMEOUT_SECONDS` is 6 (probably client retries, not confirmed) | slow scenario, "over timeout" | Medium |
+| F6 | With a hanging LLM the diary arrives after ~66 s, inside the webhook request (20 s x 3 attempts) | slow scenario; compare with the Vercel function limit | Medium |
+| F7 | Events in one delivery are handled one after another | 5 events: replies at 0.3, 0.65, 0.96, 1.27, 1.56 s | Low |
+| F8 | A text question without a `field_validation_rule` accepts anything, and only the final confirm rejects it | seen while building the seed; not a performance issue | To check |
+
+How much F1 costs on Linux (Vercel) is not measured; loading the certificate store is usually
+much cheaper there than on Windows.
+
+**Worked:** no duplicate answers from a double-tapped confirm; a failing LLM still got a reply
+and a diary; reminders that LINE rejected were sent on the next run and not again after that.
+
+## Against the proposed targets (30 farmers chatting at once)
+
+| Target | Result | Verdict |
+|---|---|---|
+| Webhook response p95 under 1 s | up to 1.13 s | Not met, narrowly (local server; on Vercel the response may wait for the processing) |
+| Reply p95 under 3 s without the LLM | 5.5-10 s (10 farmers: 1.5-2.9 s) | Not met (F1) |
+| Reply p95 under 8 s with the LLM | free text 12.2 s (10 farmers: 2.8 s) | Not met |
+| Errors under 1% | chat 0; LIFF had HTTP 500s | Chat met, LIFF not |
+
+## Not measured
+
+- Vercel preview + Neon, and cold start on a deployment.
+- Calibration against a real LINE test channel and a real LLM.
+- `/auth/line/link` success: the seeded accounts are already linked, so every call ends in 409
+  after the password and token checks.
+- The reminder-burst scenario as its own run; the 30-farmer chat run is the closest.
+- Query counts per recipient, and partial failure of only some multicast chunks.
+
+## Results
+
+### Chat, 1 farmer
+
+| Step | n | errors | p50 ms | p95 ms | p99 ms | max ms |
+|---|---:|---:|---:|---:|---:|---:|
+| ack: 5 events | 1 | 0 | 15 | 15 | 15 | 15 |
+| ack: answer date | 2 | 0 | 12 | 12 | 12 | 12 |
+| ack: answer number | 2 | 0 | 11 | 11 | 11 | 11 |
+| ack: confirm | 1 | 0 | 17 | 17 | 17 | 17 |
+| ack: decline autofill | 2 | 0 | 16 | 16 | 16 | 16 |
+| ack: double confirm | 2 | 0 | 20 | 20 | 20 | 20 |
+| ack: follow | 1 | 0 | 11 | 11 | 11 | 11 |
+| ack: free text | 1 | 0 | 10 | 10 | 10 | 10 |
+| ack: location | 1 | 0 | 10 | 10 | 10 | 10 |
+| ack: redelivered answer | 1 | 0 | 11 | 11 | 11 | 11 |
+| ack: start keyword | 1 | 0 | 559 | 559 | 559 | 559 |
+| ack: start task | 2 | 0 | 12 | 12 | 12 | 12 |
+| ack: sticker | 1 | 0 | 12 | 12 | 12 | 12 |
+| ack: unlinked | 1 | 0 | 10 | 10 | 10 | 10 |
+| push: diary | 1 | 0 | 1,855 | 1,855 | 1,855 | 1,855 |
+| reply: answer date | 2 | 0 | 1,652 | 1,652 | 1,652 | 1,652 |
+| reply: answer number | 2 | 0 | 410 | 410 | 410 | 410 |
+| reply: confirm | 1 | 0 | 494 | 494 | 494 | 494 |
+| reply: decline autofill | 2 | 0 | 388 | 388 | 388 | 388 |
+| reply: double confirm | 2 | 0 | 455 | 455 | 455 | 455 |
+| reply: event 1 of 5 | 1 | 0 | 331 | 331 | 331 | 331 |
+| reply: event 2 of 5 | 1 | 0 | 653 | 653 | 653 | 653 |
+| reply: event 3 of 5 | 1 | 0 | 958 | 958 | 958 | 958 |
+| reply: event 4 of 5 | 1 | 0 | 1,266 | 1,266 | 1,266 | 1,266 |
+| reply: event 5 of 5 | 1 | 0 | 1,562 | 1,562 | 1,562 | 1,562 |
+| reply: follow | 1 | 0 | 328 | 328 | 328 | 328 |
+| reply: free text | 1 | 0 | 1,395 | 1,395 | 1,395 | 1,395 |
+| reply: location | 1 | 0 | 256 | 256 | 256 | 256 |
+| reply: redelivered answer | 1 | 0 | 323 | 323 | 323 | 323 |
+| reply: start keyword | 1 | 0 | 873 | 873 | 873 | 873 |
+| reply: start task | 2 | 0 | 392 | 392 | 392 | 392 |
+| reply: sticker | 1 | 0 | 283 | 283 | 283 | 283 |
+| reply: unlinked | 1 | 0 | 286 | 286 | 286 | 286 |
+
+### Chat, 10 farmers
+
+| Step | n | errors | p50 ms | p95 ms | p99 ms | max ms |
+|---|---:|---:|---:|---:|---:|---:|
+| ack: 5 events | 1 | 0 | 15 | 15 | 15 | 15 |
+| ack: answer date | 21 | 0 | 165 | 432 | 587 | 587 |
+| ack: answer number | 21 | 0 | 165 | 454 | 819 | 819 |
+| ack: confirm | 20 | 0 | 191 | 519 | 519 | 519 |
+| ack: decline autofill | 12 | 0 | 183 | 632 | 632 | 632 |
+| ack: double confirm | 2 | 0 | 30 | 30 | 30 | 30 |
+| ack: follow | 10 | 0 | 105 | 484 | 484 | 484 |
+| ack: free text | 10 | 0 | 245 | 362 | 362 | 362 |
+| ack: location | 10 | 0 | 70 | 287 | 287 | 287 |
+| ack: redelivered answer | 1 | 0 | 16 | 16 | 16 | 16 |
+| ack: start keyword | 20 | 0 | 237 | 670 | 670 | 670 |
+| ack: start task | 21 | 0 | 196 | 634 | 682 | 682 |
+| ack: sticker | 10 | 0 | 253 | 511 | 511 | 511 |
+| ack: unlinked | 10 | 0 | 224 | 389 | 389 | 389 |
+| push: diary | 20 | 0 | 4,734 | 6,388 | 6,388 | 6,388 |
+| reply: answer date | 21 | 0 | 1,625 | 2,104 | 2,648 | 2,648 |
+| reply: answer number | 21 | 0 | 1,981 | 2,720 | 2,742 | 2,742 |
+| reply: confirm | 20 | 0 | 2,282 | 2,580 | 2,580 | 2,580 |
+| reply: decline autofill | 12 | 0 | 2,232 | 2,385 | 2,385 | 2,385 |
+| reply: double confirm | 2 | 0 | 581 | 581 | 581 | 581 |
+| reply: event 1 of 5 | 1 | 0 | 329 | 329 | 329 | 329 |
+| reply: event 2 of 5 | 1 | 0 | 679 | 679 | 679 | 679 |
+| reply: event 3 of 5 | 1 | 0 | 1,000 | 1,000 | 1,000 | 1,000 |
+| reply: event 4 of 5 | 1 | 0 | 1,339 | 1,339 | 1,339 | 1,339 |
+| reply: event 5 of 5 | 1 | 0 | 1,669 | 1,669 | 1,669 | 1,669 |
+| reply: follow | 10 | 0 | 863 | 974 | 974 | 974 |
+| reply: free text | 10 | 0 | 2,367 | 2,768 | 2,768 | 2,768 |
+| reply: location | 10 | 0 | 1,011 | 1,582 | 1,582 | 1,582 |
+| reply: redelivered answer | 1 | 0 | 388 | 388 | 388 | 388 |
+| reply: start keyword | 20 | 0 | 2,345 | 2,940 | 2,940 | 2,940 |
+| reply: start task | 21 | 0 | 1,823 | 2,266 | 2,575 | 2,575 |
+| reply: sticker | 10 | 0 | 1,530 | 1,604 | 1,604 | 1,604 |
+| reply: unlinked | 10 | 0 | 1,337 | 1,473 | 1,473 | 1,473 |
+
+### Chat, 30 farmers
+
+| Step | n | errors | p50 ms | p95 ms | p99 ms | max ms |
+|---|---:|---:|---:|---:|---:|---:|
+| ack: 5 events | 1 | 0 | 23 | 23 | 23 | 23 |
+| ack: answer date | 61 | 0 | 561 | 895 | 1,137 | 1,137 |
+| ack: answer number | 61 | 0 | 511 | 906 | 1,256 | 1,256 |
+| ack: confirm | 60 | 0 | 461 | 845 | 927 | 927 |
+| ack: decline autofill | 41 | 0 | 456 | 771 | 1,267 | 1,267 |
+| ack: double confirm | 2 | 0 | 33 | 33 | 33 | 33 |
+| ack: follow | 30 | 0 | 481 | 1,080 | 1,402 | 1,402 |
+| ack: free text | 30 | 0 | 543 | 1,128 | 1,461 | 1,461 |
+| ack: location | 30 | 0 | 576 | 1,093 | 1,137 | 1,137 |
+| ack: redelivered answer | 1 | 0 | 11 | 11 | 11 | 11 |
+| ack: start keyword | 60 | 0 | 356 | 869 | 1,046 | 1,046 |
+| ack: start task | 61 | 0 | 530 | 1,037 | 1,195 | 1,195 |
+| ack: sticker | 30 | 0 | 539 | 801 | 804 | 804 |
+| ack: unlinked | 30 | 0 | 621 | 1,045 | 1,181 | 1,181 |
+| push: diary | 60 | 0 | 12,648 | 15,900 | 17,509 | 17,509 |
+| reply: answer date | 61 | 0 | 5,517 | 7,260 | 8,059 | 8,059 |
+| reply: answer number | 61 | 0 | 5,354 | 7,479 | 9,845 | 9,845 |
+| reply: confirm | 60 | 0 | 6,977 | 10,005 | 10,712 | 10,712 |
+| reply: decline autofill | 41 | 0 | 5,586 | 6,949 | 8,721 | 8,721 |
+| reply: double confirm | 2 | 0 | 516 | 516 | 516 | 516 |
+| reply: event 1 of 5 | 1 | 0 | 507 | 507 | 507 | 507 |
+| reply: event 2 of 5 | 1 | 0 | 941 | 941 | 941 | 941 |
+| reply: event 3 of 5 | 1 | 0 | 1,276 | 1,276 | 1,276 | 1,276 |
+| reply: event 4 of 5 | 1 | 0 | 1,638 | 1,638 | 1,638 | 1,638 |
+| reply: event 5 of 5 | 1 | 0 | 2,069 | 2,069 | 2,069 | 2,069 |
+| reply: follow | 30 | 0 | 3,617 | 5,471 | 6,391 | 6,391 |
+| reply: free text | 30 | 0 | 8,454 | 12,151 | 13,409 | 13,409 |
+| reply: location | 30 | 0 | 5,389 | 8,108 | 10,629 | 10,629 |
+| reply: redelivered answer | 1 | 0 | 345 | 345 | 345 | 345 |
+| reply: start keyword | 60 | 0 | 5,643 | 8,343 | 12,420 | 12,420 |
+| reply: start task | 61 | 0 | 5,470 | 8,747 | 10,699 | 10,699 |
+| reply: sticker | 30 | 0 | 4,712 | 7,457 | 9,637 | 9,637 |
+| reply: unlinked | 30 | 0 | 4,705 | 6,623 | 7,432 | 7,432 |
+
+### Slow paths, 10 farmers
+
+| Step | n | errors | p50 ms | p95 ms | p99 ms | max ms |
+|---|---:|---:|---:|---:|---:|---:|
+| ack: answer date | 20 | 0 | 231 | 644 | 644 | 644 |
+| ack: answer number | 40 | 0 | 188 | 410 | 488 | 488 |
+| ack: decline autofill | 40 | 0 | 226 | 720 | 911 | 911 |
+| ack: failing: confirm | 10 | 0 | 147 | 785 | 785 | 785 |
+| ack: failing: date in words (parse) | 10 | 0 | 308 | 363 | 363 | 363 |
+| ack: failing: free text (intent) | 10 | 0 | 149 | 553 | 553 | 553 |
+| ack: fast: confirm | 10 | 0 | 259 | 491 | 491 | 491 |
+| ack: fast: date in words (parse) | 10 | 0 | 66 | 122 | 122 | 122 |
+| ack: fast: free text (intent) | 10 | 0 | 398 | 425 | 425 | 425 |
+| ack: over timeout: confirm | 10 | 0 | 189 | 448 | 448 | 448 |
+| ack: over timeout: date in words (parse) | 10 | 0 | 171 | 488 | 488 | 488 |
+| ack: over timeout: free text (intent) | 10 | 0 | 166 | 495 | 495 | 495 |
+| ack: slow: confirm | 10 | 0 | 358 | 637 | 637 | 637 |
+| ack: slow: date in words (parse) | 10 | 0 | 142 | 627 | 627 | 627 |
+| ack: slow: free text (intent) | 10 | 0 | 91 | 565 | 565 | 565 |
+| ack: start keyword | 40 | 0 | 108 | 157 | 176 | 176 |
+| ack: start task | 40 | 0 | 151 | 1,035 | 1,107 | 1,107 |
+| push: failing: diary | 10 | 0 | 6,795 | 7,682 | 7,682 | 7,682 |
+| push: fast: diary | 10 | 0 | 4,641 | 5,367 | 5,367 | 5,367 |
+| push: over timeout: diary | 10 | 0 | 65,807 | 66,538 | 66,538 | 66,538 |
+| push: slow: diary | 10 | 0 | 7,398 | 7,618 | 7,618 | 7,618 |
+| reply: answer date | 20 | 0 | 1,735 | 2,395 | 2,395 | 2,395 |
+| reply: answer number | 40 | 0 | 1,811 | 2,245 | 2,360 | 2,360 |
+| reply: decline autofill | 40 | 0 | 1,889 | 2,417 | 2,429 | 2,429 |
+| reply: failing: confirm | 10 | 0 | 2,460 | 3,817 | 3,817 | 3,817 |
+| reply: failing: date in words (parse) | 10 | 0 | 5,223 | 5,735 | 5,735 | 5,735 |
+| reply: failing: free text (intent) | 10 | 0 | 5,317 | 5,618 | 5,618 | 5,618 |
+| reply: fast: confirm | 10 | 0 | 2,513 | 3,089 | 3,089 | 3,089 |
+| reply: fast: date in words (parse) | 10 | 0 | 2,132 | 2,722 | 2,722 | 2,722 |
+| reply: fast: free text (intent) | 10 | 0 | 1,804 | 1,865 | 1,865 | 1,865 |
+| reply: over timeout: confirm | 10 | 0 | 2,620 | 2,887 | 2,887 | 2,887 |
+| reply: over timeout: date in words (parse) | 10 | 0 | 22,490 | 23,283 | 23,283 | 23,283 |
+| reply: over timeout: free text (intent) | 10 | 0 | 21,969 | 22,610 | 22,610 | 22,610 |
+| reply: slow: confirm | 10 | 0 | 2,006 | 2,191 | 2,191 | 2,191 |
+| reply: slow: date in words (parse) | 10 | 0 | 5,831 | 7,108 | 7,108 | 7,108 |
+| reply: slow: free text (intent) | 10 | 0 | 6,059 | 6,799 | 6,799 | 6,799 |
+| reply: start keyword | 40 | 0 | 1,411 | 2,223 | 2,244 | 2,244 |
+| reply: start task | 40 | 0 | 1,954 | 2,866 | 2,935 | 2,935 |
+
+### LIFF, 20 farmers
+
+| Step | n | errors | p50 ms | p95 ms | p99 ms | max ms |
+|---|---:|---:|---:|---:|---:|---:|
+| GET /line/liff/tasks (LINE token) | 80 | 2 | 9,020 | 14,062 | 15,907 | 15,907 |
+| GET /line/liff/tasks (our token) | 80 | 0 | 5,072 | 8,414 | 10,306 | 10,306 |
+| POST /auth/line/link | 20 | 20 | 20,165 | 28,441 | 28,441 | 28,441 |
+| POST /auth/line/login | 20 | 4 | 20,412 | 24,459 | 24,459 | 24,459 |
+| POST /line/liff/tasks/{id}/start | 80 | 0 | 6,344 | 11,950 | 13,429 | 13,429 |
+
+- POST /auth/line/login: HTTP 500 {"detail":"Internal Server Error"}
+- POST /auth/line/link: HTTP 409 {"detail":"บัญชี LINE นี้ถูกผูกกับบัญชีผู้ใช้ไปแล้ว"}
+- POST /auth/line/link: HTTP 500 {"detail":"Internal Server Error"}
+- GET /line/liff/tasks (LINE token): HTTP 500 {"detail":"Internal Server Error"}
+
+### Cron, 100 farmers
+
+Recipient counts are messages across 3 tasks. Each overlap line shows what both runs sent together.
+
+| Step | n | errors | p50 ms | p95 ms | p99 ms | max ms |
+|---|---:|---:|---:|---:|---:|---:|
+| POST /service/notifications (1 users) | 1 | 0 | 295 | 295 | 295 | 295 |
+| POST /service/notifications (100 users) | 1 | 0 | 294 | 294 | 294 | 294 |
+| pause-idle-conversations | 1 | 0 | 61 | 61 | 61 | 61 |
+| recurrence | 1 | 0 | 76 | 76 | 76 | 76 |
+| reminders, LINE failing | 1 | 0 | 1,514 | 1,514 | 1,514 | 1,514 |
+| reminders, already sent | 1 | 0 | 197 | 197 | 197 | 197 |
+| reminders, overlap A | 1 | 0 | 4,291 | 4,291 | 4,291 | 4,291 |
+| reminders, overlap B | 1 | 0 | 4,258 | 4,258 | 4,258 | 4,258 |
+| reminders, retry | 1 | 0 | 1,439 | 1,439 | 1,439 | 1,439 |
+
+- reminders, LINE failing: 3 multicast calls, 300 recipients
+- reminders, retry: 3 multicast calls, 300 recipients
+- reminders, already sent: 0 multicast calls, 0 recipients
+- reminders, overlap B: 6 multicast calls, 600 recipients
+- reminders, overlap A: 6 multicast calls, 600 recipients
+
+### Cron, 600 farmers
+
+Recipient counts are messages across 3 tasks. Each overlap line shows what both runs sent together.
+
+| Step | n | errors | p50 ms | p95 ms | p99 ms | max ms |
+|---|---:|---:|---:|---:|---:|---:|
+| POST /service/notifications (1 users) | 1 | 0 | 244 | 244 | 244 | 244 |
+| POST /service/notifications (100 users) | 1 | 0 | 246 | 246 | 246 | 246 |
+| POST /service/notifications (600 users) | 1 | 0 | 481 | 481 | 481 | 481 |
+| pause-idle-conversations | 1 | 0 | 27 | 27 | 27 | 27 |
+| recurrence | 1 | 0 | 46 | 46 | 46 | 46 |
+| reminders, LINE failing | 1 | 0 | 2,093 | 2,093 | 2,093 | 2,093 |
+| reminders, already sent | 1 | 0 | 152 | 152 | 152 | 152 |
+| reminders, overlap A | 1 | 0 | 7,767 | 7,767 | 7,767 | 7,767 |
+| reminders, overlap B | 1 | 0 | 7,765 | 7,765 | 7,765 | 7,765 |
+| reminders, retry | 1 | 0 | 2,792 | 2,792 | 2,792 | 2,792 |
+
+- reminders, LINE failing: 6 multicast calls, 1800 recipients
+- reminders, retry: 6 multicast calls, 1800 recipients
+- reminders, already sent: 0 multicast calls, 0 recipients
+- reminders, overlap A: 12 multicast calls, 3600 recipients
+- reminders, overlap B: 12 multicast calls, 3600 recipients
+
+### Cron, 2,000 farmers
+
+Recipient counts are messages across 3 tasks. Each overlap line shows what both runs sent together.
+
+| Step | n | errors | p50 ms | p95 ms | p99 ms | max ms |
+|---|---:|---:|---:|---:|---:|---:|
+| POST /service/notifications (1 users) | 1 | 0 | 228 | 228 | 228 | 228 |
+| POST /service/notifications (100 users) | 1 | 0 | 233 | 233 | 233 | 233 |
+| POST /service/notifications (2000 users) | 1 | 0 | 972 | 972 | 972 | 972 |
+| pause-idle-conversations | 1 | 0 | 28 | 28 | 28 | 28 |
+| recurrence | 1 | 0 | 38 | 38 | 38 | 38 |
+| reminders, LINE failing | 1 | 0 | 3,221 | 3,221 | 3,221 | 3,221 |
+| reminders, already sent | 1 | 0 | 183 | 183 | 183 | 183 |
+| reminders, overlap A | 1 | 0 | 14,712 | 14,712 | 14,712 | 14,712 |
+| reminders, overlap B | 1 | 0 | 14,547 | 14,547 | 14,547 | 14,547 |
+| reminders, retry | 1 | 0 | 3,091 | 3,091 | 3,091 | 3,091 |
+
+- reminders, LINE failing: 12 multicast calls, 6000 recipients
+- reminders, retry: 12 multicast calls, 6000 recipients
+- reminders, already sent: 0 multicast calls, 0 recipients
+- reminders, overlap B: 24 multicast calls, 12000 recipients
+- reminders, overlap A: 24 multicast calls, 12000 recipients
+
+### Experiment: cached SSL context, chat, 30 farmers
+
+The 3 confirms and 7 diaries slow or missing here coincide with a ~38 s stall, consistent with F2 (not confirmed).
+
+| Step | n | errors | p50 ms | p95 ms | p99 ms | max ms |
+|---|---:|---:|---:|---:|---:|---:|
+| ack: 5 events | 1 | 0 | 18 | 18 | 18 | 18 |
+| ack: answer date | 61 | 0 | 136 | 243 | 257 | 257 |
+| ack: answer number | 61 | 0 | 151 | 332 | 437 | 437 |
+| ack: confirm | 60 | 0 | 108 | 554 | 625 | 625 |
+| ack: decline autofill | 20 | 0 | 87 | 195 | 195 | 195 |
+| ack: double confirm | 2 | 0 | 27 | 27 | 27 | 27 |
+| ack: follow | 30 | 0 | 51 | 161 | 162 | 162 |
+| ack: free text | 30 | 0 | 85 | 639 | 658 | 658 |
+| ack: location | 30 | 0 | 57 | 117 | 146 | 146 |
+| ack: redelivered answer | 1 | 0 | 15 | 15 | 15 | 15 |
+| ack: start keyword | 60 | 0 | 291 | 415 | 6,539 | 6,539 |
+| ack: start task | 61 | 0 | 118 | 225 | 240 | 240 |
+| ack: sticker | 30 | 0 | 62 | 106 | 118 | 118 |
+| ack: unlinked | 30 | 0 | 37 | 115 | 117 | 117 |
+| confirm: not saved | 0 | 13 | 0 | 0 | 0 | 0 |
+| push: diary | 40 | 7 | 2,812 | 39,952 | 39,969 | 39,969 |
+| reply: answer date | 61 | 0 | 1,153 | 1,966 | 2,428 | 2,428 |
+| reply: answer number | 61 | 0 | 941 | 2,184 | 2,373 | 2,373 |
+| reply: confirm | 57 | 3 | 1,481 | 37,956 | 38,242 | 38,242 |
+| reply: decline autofill | 20 | 0 | 808 | 1,830 | 1,830 | 1,830 |
+| reply: double confirm | 2 | 0 | 339 | 339 | 339 | 339 |
+| reply: event 1 of 5 | 1 | 0 | 262 | 262 | 262 | 262 |
+| reply: event 2 of 5 | 1 | 0 | 477 | 477 | 477 | 477 |
+| reply: event 3 of 5 | 1 | 0 | 718 | 718 | 718 | 718 |
+| reply: event 4 of 5 | 1 | 0 | 1,100 | 1,100 | 1,100 | 1,100 |
+| reply: event 5 of 5 | 1 | 0 | 1,328 | 1,328 | 1,328 | 1,328 |
+| reply: follow | 30 | 0 | 320 | 661 | 667 | 667 |
+| reply: free text | 30 | 0 | 1,831 | 2,345 | 2,359 | 2,359 |
+| reply: location | 30 | 0 | 406 | 742 | 760 | 760 |
+| reply: redelivered answer | 1 | 0 | 268 | 268 | 268 | 268 |
+| reply: start keyword | 60 | 0 | 1,487 | 2,729 | 8,493 | 8,493 |
+| reply: start task | 61 | 0 | 1,104 | 2,292 | 2,919 | 2,919 |
+| reply: sticker | 30 | 0 | 402 | 530 | 541 | 541 |
+| reply: unlinked | 30 | 0 | 384 | 580 | 582 | 582 |
+
+### Experiment: cached SSL context, LIFF, 20 farmers
+
+| Step | n | errors | p50 ms | p95 ms | p99 ms | max ms |
+|---|---:|---:|---:|---:|---:|---:|
+| GET /line/liff/tasks (LINE token) | 100 | 0 | 840 | 1,559 | 1,839 | 1,839 |
+| GET /line/liff/tasks (our token) | 100 | 0 | 559 | 879 | 1,106 | 1,106 |
+| POST /auth/line/link | 20 | 20 | 2,390 | 3,496 | 3,496 | 3,496 |
+| POST /auth/line/login | 20 | 0 | 1,228 | 1,514 | 1,514 | 1,514 |
+| POST /line/liff/tasks/{id}/start | 100 | 0 | 1,082 | 1,673 | 1,743 | 1,743 |
+
+- POST /auth/line/link: HTTP 409 {"detail":"บัญชี LINE นี้ถูกผูกกับบัญชีผู้ใช้ไปแล้ว"}
