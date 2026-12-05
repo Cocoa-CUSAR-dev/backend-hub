@@ -190,6 +190,23 @@ async def test_rounds_keep_their_people_and_their_reminders(
     assert (schedule.time_of_day, schedule.created_by) == (time(7), researcher.user_id)
 
 
+async def test_rounds_keep_the_rules_so_a_later_holder_of_the_role_sees_them(
+    db_session: AsyncSession,  # noqa: F811
+    researcher: Actor,
+) -> None:
+    role = await insert(db_session, "auth.role", role_name=f"r-{uuid4().hex[:6]}")
+    holder = await insert(db_session, "auth.user_account", username=f"h-{uuid4()}")
+    await insert(db_session, "auth.user_role", user_id=holder, role_id=role)
+    _form, template = await _repeating(
+        db_session, researcher, recipients=[{"type": "ROLE", "id": str(role)}]
+    )
+
+    await recurrence.run(db_session, datetime(2026, 11, 2, 1))
+
+    (round_,) = await _rounds(db_session, template)
+    assert await db.tasks.task_recipients(db_session, round_.task_id) == [("ROLE", role)]
+
+
 async def test_recipients_that_name_nobody_any_more_open_no_round(
     db_session: AsyncSession,  # noqa: F811
     researcher: Actor,

@@ -91,6 +91,18 @@ async def update_schedule(
         )
 
 
+async def someone_may_still_join(session: Session, task_id: UUID, now: datetime) -> bool:
+    """Whether a task nobody owes right now could be owed later: it is aimed at
+    a role and has not closed, so someone may yet get that role
+    (docs-and-plan#348). Its schedules must stay on until then.
+    """
+    window = await db.tasks.task_window(session, task_id)
+    if window is None or (window.close_at is not None and window.close_at < now):
+        return False
+    rules = await db.tasks.task_recipients(session, task_id)
+    return any(kind == "ROLE" for kind, _ in rules)
+
+
 async def users_owing_task(
     session: Session,
     task_id: UUID,
@@ -106,9 +118,11 @@ async def users_owing_task(
     recipients existed -- is aimed at everyone, so this behaves exactly as it
     always did for those.
 
-    US4-4: a task that has assignees is only for those people (a task with
-    none is for everyone, as before), so only they can owe it -- a reminder
-    must never name a task the person cannot see. Same rule as the task list.
+    Only the people the task is for can owe it -- a reminder must never name
+    a task the person cannot see. Same rule as the task list
+    (db.tasks._VISIBLE_TO_USER): its assignees, plus whoever its recipient
+    rules aim at now (someone who got the role after the task was made too,
+    docs-and-plan#348); everyone when it has neither.
 
     Scoped to people with a linked LINE account on purpose: a LINE push is the
     only delivery channel in the MVP (ADR 0006), so users with no linked
@@ -125,9 +139,14 @@ async def users_owing_task(
     candidates = set(await db.auth.line_linked_user_ids(session))
     candidates -= await db.tasks.responder_ids(session, task_id)
 
-    assignees = await db.tasks.assignee_ids(session, task_id)
-    if assignees:
-        candidates &= set(assignees)
+    assignees = set(await db.tasks.assignee_ids(session, task_id))
+    task_rules = await db.tasks.task_recipients(session, task_id)
+    if assignees or task_rules:
+        aimed_at = assignees | {i for kind, i in task_rules if kind == "USER"}
+        aimed_at |= await db.auth.user_ids_with_any_role(
+            session, [i for kind, i in task_rules if kind == "ROLE"]
+        )
+        candidates &= aimed_at
 
     if schedule_id is not None:
         rules = await db.notify.recipients_of(session, schedule_id)

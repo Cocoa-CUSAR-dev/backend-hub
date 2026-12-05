@@ -93,6 +93,15 @@ class InvalidLineSignature(AppError):
     detail = "Invalid LINE webhook signature"
 
 
+class TooManyAttempts(AppError):
+    """Too many wrong passwords or sign-up codes in a short time
+    (docs-and-plan#359, #360). Said the same way whether or not the last try
+    was right, so a guesser learns nothing from it."""
+
+    status_code = status.HTTP_429_TOO_MANY_REQUESTS
+    detail = "ลองผิดหลายครั้งเกินไป กรุณารอสักครู่แล้วลองใหม่"
+
+
 class InvalidLiffToken(AppError):
     detail = "Invalid or expired LIFF ID token"
 
@@ -105,12 +114,28 @@ class LineAccountNotLinked(Forbidden):
     detail = "บัญชี LINE นี้ยังไม่ได้เชื่อมกับบัญชีในระบบ"
 
 
+class InvalidResetCode(AppError):
+    """The forgot-password code is wrong, expired or already used. One message
+    for all three (and for an unknown account), so the answer says nothing
+    about which."""
+
+    status_code = status.HTTP_400_BAD_REQUEST
+    detail = "รหัสไม่ถูกต้องหรือหมดอายุ กรุณาขอรหัสใหม่"
+
+
 class InvalidCronSecret(Unauthorized):
     detail = "Invalid or missing cron secret"
 
 
 class InvalidServiceKey(Unauthorized):
     detail = "Invalid or missing service key"
+
+
+class TaskNotOpenYet(Conflict):
+    """An answer sent before the task's open_at (docs-and-plan#349). After
+    close_at an answer is still taken: the task is OVERDUE, as in Go."""
+
+    detail = "งานนี้ยังไม่เปิดให้ส่ง"
 
 
 class ConversationNotFound(NotFound):

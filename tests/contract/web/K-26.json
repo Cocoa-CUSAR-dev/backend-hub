@@ -44,6 +44,11 @@
         "value": "รถมอเตอร์ไซค์",
         "source": null,
         "editable": true
+      },
+      "hub": {
+        "ignore": [
+          "valueLabel"
+        ]
       }
     },
     {
@@ -67,6 +72,11 @@
         "value": "2026-10-07",
         "source": null,
         "editable": true
+      },
+      "hub": {
+        "ignore": [
+          "valueLabel"
+        ]
       }
     },
     {

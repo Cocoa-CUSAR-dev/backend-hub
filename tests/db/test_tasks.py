@@ -14,14 +14,17 @@ async def _user(session: AsyncSession) -> UUID:
     return user_id
 
 
+# Far enough ahead that these tasks stay open whenever the suite runs.
+_STILL_OPEN = datetime(2099, 12, 31)
+
+
 async def _task(session: AsyncSession, title: str, open_at: datetime, **extra: object) -> UUID:
     task_id = await insert(
         session,
         "form.task",
         title=title,
         open_at=open_at,
-        close_at=datetime(2026, 12, 31),
-        **extra,
+        **{"close_at": _STILL_OPEN, **extra},
     )
     assert task_id is not None
     return task_id
@@ -315,3 +318,80 @@ async def test_response_counts_by_form(db_session: AsyncSession) -> None:
 
     assert (counts[form_a], counts[form_b]) == (2, 1)
     assert None not in counts
+
+
+# ---- a task aimed at a role (docs-and-plan#348) -----------------------------------
+
+
+async def _role(session: AsyncSession, name: str) -> UUID:
+    role_id = await insert(session, "auth.role", role_name=f"{name}-{uuid4().hex[:6]}")
+    assert role_id is not None
+    return role_id
+
+
+async def test_a_task_for_a_role_reaches_someone_who_got_the_role_later(
+    db_session: AsyncSession,
+) -> None:
+    farmer_role = await _role(db_session, "farmer")
+    early = await _user(db_session)
+    await insert(db_session, "auth.user_role", user_id=early, role_id=farmer_role)
+    task = await _task(db_session, "for farmers", datetime(2026, 10, 1, 8))
+    await insert(db_session, "form.task_recipient", task_id=task, recipient_type="ROLE",
+                 role_id=farmer_role)  # fmt: skip
+    # The form builder resolves the rule once, when the task is made.
+    await insert(db_session, "form.assignment", task_id=task, user_id=early)
+
+    late = await _user(db_session)  # signs up afterwards
+    await insert(db_session, "auth.user_role", user_id=late, role_id=farmer_role)
+    stranger = await _user(db_session)  # never a farmer
+
+    for who, sees in ((early, True), (late, True), (stranger, False)):
+        assert (task in {r.task_id for r in await _list(db_session, who)}) is sees
+        assert await db.tasks.task_visible_to(db_session, who, task) is sees
+
+
+async def test_a_task_for_a_role_nobody_held_yet_is_not_for_everyone(
+    db_session: AsyncSession,
+) -> None:
+    # Made before any processor existed: rules, but no assignment rows. The
+    # old rule ("no assignments = everyone") showed it to every user.
+    processor_role = await _role(db_session, "processor")
+    task = await _task(db_session, "for processors", datetime(2026, 10, 1, 8))
+    await insert(db_session, "form.task_recipient", task_id=task, recipient_type="ROLE",
+                 role_id=processor_role)  # fmt: skip
+    farmer = await _user(db_session)
+    processor = await _user(db_session)
+    await insert(db_session, "auth.user_role", user_id=processor, role_id=processor_role)
+
+    assert not await db.tasks.task_visible_to(db_session, farmer, task)
+    assert await db.tasks.task_visible_to(db_session, processor, task)
+
+
+async def test_a_task_for_one_person_is_only_theirs(db_session: AsyncSession) -> None:
+    me = await _user(db_session)
+    other = await _user(db_session)
+    task = await _task(db_session, "for me", datetime(2026, 10, 1, 8))
+    await insert(db_session, "form.task_recipient", task_id=task, recipient_type="USER",
+                 user_id=me)  # fmt: skip
+
+    assert await db.tasks.task_visible_to(db_session, me, task)
+    assert not await db.tasks.task_visible_to(db_session, other, task)
+
+
+async def test_a_closed_task_does_not_reach_back_to_a_newcomer_who_never_answered(
+    db_session: AsyncSession,
+) -> None:
+    farmer_role = await _role(db_session, "farmer")
+    early, late, answered = [await _user(db_session) for _ in range(3)]
+    for who in (early, late, answered):
+        await insert(db_session, "auth.user_role", user_id=who, role_id=farmer_role)
+    task = await _task(db_session, "long closed", datetime(2020, 1, 1, 8),
+                       close_at=datetime(2020, 1, 2))  # fmt: skip
+    await insert(db_session, "form.task_recipient", task_id=task, recipient_type="ROLE",
+                 role_id=farmer_role)  # fmt: skip
+    await insert(db_session, "form.assignment", task_id=task, user_id=early)
+    await _answer(db_session, task, answered, datetime(2020, 1, 1, 9))
+
+    for who, sees in ((early, True), (late, False), (answered, True)):
+        assert (task in {r.task_id for r in await _list(db_session, who)}) is sees
+        assert await db.tasks.task_visible_to(db_session, who, task) is sees

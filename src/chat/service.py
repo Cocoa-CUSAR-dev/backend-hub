@@ -2015,10 +2015,10 @@ async def confirm_conversation(
             submission_failed=True,
         )
     except Exception:
-        # Go's dissection logic is real now (not a stub -- see tasks/client.py's
-        # docstring), so a failure here means an actual problem worth reading
-        # the exception message for (bad service key, no matching
-        # chat.conversation, etc.) -- not an expected gap.
+        # Saving and dissecting the answer is real (tasks.answers.submit), so
+        # a failure here means an actual problem worth reading the exception
+        # message for (no matching chat.conversation, a DB error, etc.) -- not
+        # an expected gap.
         #
         # Deliberately NOT marking the conversation COMPLETED here, and NOT
         # telling the farmer it saved -- it didn't. A prior version of this

@@ -38,7 +38,8 @@ class _Table:
     # (column, JSON field) pairs, in Go's field order.
     fields: tuple[tuple[str, str], ...]
     flags: frozenset[str] = frozenset()
-    # The query parameter that filters this table by the column of the same name.
+    # The query parameter that filters this table by the column of the same
+    # name. Every such column is a uuid, so the value is parsed as one.
     filter_by: str | None = None
 
 
@@ -135,7 +136,9 @@ _TABLES: dict[str, _Table] = {
                 "district_id",
                 "description",
             )
-        ),
+        )
+        # Not in Go's shape: lets the app fill the postcode without asking for "location".
+        + (("zipcode", "zip_code"),),
         filter_by="district_id",
     ),
 }
@@ -165,6 +168,14 @@ class Filters:
     def get(self, name: str) -> str | None:
         value: str | None = getattr(self, name)
         return value or None
+
+
+def _uuid(value: str) -> UUID | None:
+    """`value` as a UUID, or None when it isn't one."""
+    try:
+        return UUID(value)
+    except ValueError:
+        return None
 
 
 def _text(value: Any) -> str:
@@ -254,18 +265,24 @@ async def constants(
     table = _TABLES.get(key)
     if table is not None:
         value = filters.get(table.filter_by) if table.filter_by else None
+        parent = _uuid(value) if value else None
+        if value and parent is None:
+            return []  # not a uuid, so no row can have it as its parent
         rows = await db.ref.constant_rows(
             session,
             table.table,
             [column for column, _ in table.fields],
-            where=(table.filter_by, value) if table.filter_by and value else None,
+            where=(table.filter_by, parent) if table.filter_by and parent else None,
         )
         return [_row(row, table.fields, table.flags) for row in rows]
     if key == "location":
         zip_code, subdistrict_id = filters.get("zip_code"), filters.get("subdistrict_id")
         if zip_code is None and subdistrict_id is None:
             raise Invalid(_NO_PLACE, fields={"zip_code": _NO_PLACE})
-        rows = await db.ref.locations(session, zip_code=zip_code, subdistrict_id=subdistrict_id)
+        sub_id = _uuid(subdistrict_id) if subdistrict_id else None
+        if subdistrict_id and sub_id is None:
+            return []  # not a uuid, so no subdistrict has it
+        rows = await db.ref.locations(session, zip_code=zip_code, subdistrict_id=sub_id)
         return [{field: _text(row[field]) for field in _LOCATION_FIELDS} for row in rows]
     own = await _own_rows(session, actor, key, filters)
     if own is None:

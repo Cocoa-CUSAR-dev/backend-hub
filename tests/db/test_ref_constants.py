@@ -141,6 +141,46 @@ async def test_districts_and_subdistricts_filter_by_their_parent(db_session: Asy
     assert [(s["subdistrict_id"], s["district_id"]) for s in subs] == [(str(sub), str(district))]
 
 
+async def test_address_filters_compare_as_uuid(db_session: AsyncSession) -> None:
+    """A valid id finds its children, a bad one is an empty list (not a 500),
+    and no filter lists every row. The uuid compare is what lets Postgres use
+    the parent-id indexes and the subdistrict primary key."""
+    me = await _user(db_session)
+    province, district, sub, other = await _places(db_session)
+
+    by_upper = await service.constants(
+        db_session, me, "district", Filters(province_id=str(province).upper())
+    )
+    subs = await service.constants(
+        db_session, me, "subdistrict", Filters(district_id=str(district))
+    )
+    every_sub = await service.constants(db_session, me, "subdistrict")
+
+    assert [d["district_name_th"] for d in by_upper] == ["เมือง"]
+    assert subs[0]["zip_code"] == "50300"  # extra field, so the app needn't ask "location"
+    assert {s["subdistrict_id"] for s in every_sub} >= {str(sub)}
+    for bad in ("nope", "' OR 1=1 --", str(other)[:-1]):
+        assert await service.constants(db_session, me, "district", Filters(province_id=bad)) == []
+        assert (
+            await service.constants(db_session, me, "subdistrict", Filters(district_id=bad)) == []
+        )
+        assert (
+            await service.constants(db_session, me, "location", Filters(subdistrict_id=bad)) == []
+        )
+    assert (
+        await service.constants(
+            db_session, me, "location", Filters(zip_code="50300", subdistrict_id=str(sub))
+        )
+        != []
+    )
+    assert (
+        await service.constants(
+            db_session, me, "location", Filters(zip_code="10100", subdistrict_id=str(sub))
+        )
+        == []
+    )
+
+
 async def test_location_by_zip_or_subdistrict(db_session: AsyncSession) -> None:
     me = await _user(db_session)
     _, _, sub, _ = await _places(db_session)

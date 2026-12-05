@@ -112,7 +112,13 @@
             }
           ]
         }
-      ]
+      ],
+      "hub": {
+        "ignore": [
+          "*.fields.*.valueLabel",
+          "*.fields.*.editable"
+        ]
+      }
     },
     {
       "name": "page of one",
@@ -168,7 +174,13 @@
             }
           ]
         }
-      ]
+      ],
+      "hub": {
+        "ignore": [
+          "*.fields.*.valueLabel",
+          "*.fields.*.editable"
+        ]
+      }
     },
     {
       "name": "unknown task",

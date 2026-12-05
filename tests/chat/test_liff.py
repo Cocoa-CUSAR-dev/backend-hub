@@ -8,6 +8,7 @@ start_task pushes the right thing (or nothing, correctly, for the
 empty-parent-choices case) rather than re-proving those primitives.
 """
 
+from collections.abc import Iterator
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import UUID, uuid4
 
@@ -20,7 +21,8 @@ from src.chat.constants import ActiveSubstate
 from src.chat.service import Choice, ConversationReply
 from src.config import settings
 from src.database import get_session
-from src.exceptions import InvalidLiffToken, LineAccountNotLinked, UpstreamServiceError
+from src.db.forms import TaskForm
+from src.exceptions import InvalidLiffToken, LineAccountNotLinked
 from src.main import app
 from src.tasks.schemas import TaskOut
 
@@ -255,6 +257,21 @@ async def test_list_pending_tasks_requires_auth(client: AsyncClient) -> None:
 # --- POST /line/liff/tasks/{task_id}/start -------------------------------
 
 
+@pytest.fixture(autouse=True)
+def task_form() -> Iterator[TaskForm]:
+    """The form the task really has, whatever the request body says: every
+    start_task test sees a task assigned to the caller with this form."""
+    form = TaskForm(
+        form_id=uuid4(),
+        task_id=uuid4(),
+        handler="farm_activity",
+        is_multiple_submit=False,
+        version=1,
+    )
+    with patch("src.chat.liff._visible_task_form", AsyncMock(return_value=form)):
+        yield form
+
+
 def _override_liff_user(user_id: UUID) -> None:
     app.dependency_overrides[liff_tasks.resolve_liff_user] = lambda: liff_tasks.ResolvedLiffUser(
         user_id=user_id, line_user_id="Uabc"
@@ -308,7 +325,7 @@ async def test_start_task_starts_fresh_when_no_resumable_conversation(client: As
         ),
         patch("src.chat.liff.load_chat_form", AsyncMock(return_value=MagicMock())),
         patch("src.chat.liff.parent_picker.kind_for_handler", return_value=None),
-        patch("src.chat.liff.fetch_last_answer", AsyncMock(return_value=None)),
+        patch("src.chat.reuse.last_answer", AsyncMock(return_value=None)),
         patch(
             "src.chat.liff.service.start_conversation", AsyncMock(return_value=reply)
         ) as start_mock,
@@ -337,7 +354,7 @@ async def test_start_task_offers_autofill_instead_of_starting_blind(client: Asyn
         ),
         patch("src.chat.liff.load_chat_form", AsyncMock(return_value=MagicMock(sections=[]))),
         patch("src.chat.liff.parent_picker.kind_for_handler", return_value=None),
-        patch("src.chat.liff.fetch_last_answer", AsyncMock(return_value={"note": "old"})),
+        patch("src.chat.reuse.last_answer", AsyncMock(return_value={"note": "old"})),
         patch("src.chat.liff.reuse.sanitize_for_autofill", AsyncMock(return_value={})),
         patch("src.chat.liff.reuse.format_autofill_preview", return_value=""),
         patch("src.chat.liff.service.start_conversation", AsyncMock()) as start_mock,
@@ -384,44 +401,6 @@ async def test_start_task_tells_farmer_when_parent_choices_are_empty(client: Asy
     start_mock.assert_not_called()
 
 
-async def test_start_task_treats_fetch_last_answer_failure_as_no_offer(client: AsyncClient) -> None:
-    # Same "never block a plain start over a Go hiccup" reasoning as
-    # router.py's "start" postback branch.
-    user_id = uuid4()
-    task_id = uuid4()
-    task_form_id = uuid4()
-    reply = ConversationReply(
-        conversation_id=uuid4(), substate=ActiveSubstate.AWAITING_INPUT, text="คำถามแรก"
-    )
-    _override_liff_user(user_id)
-
-    with (
-        patch(
-            "src.chat.liff.service.find_resumable_conversation",
-            AsyncMock(return_value=None),
-        ),
-        patch("src.chat.liff.load_chat_form", AsyncMock(return_value=MagicMock())),
-        patch("src.chat.liff.parent_picker.kind_for_handler", return_value=None),
-        patch(
-            "src.chat.liff.fetch_last_answer",
-            AsyncMock(side_effect=UpstreamServiceError("Go is down")),
-        ),
-        patch(
-            "src.chat.liff.service.start_conversation", AsyncMock(return_value=reply)
-        ) as start_mock,
-        patch("src.chat.liff.push_autofill_offer", AsyncMock()) as offer_mock,
-        patch("src.chat.liff.push_text", AsyncMock()),
-    ):
-        resp = await client.post(
-            f"/line/liff/tasks/{task_id}/start",
-            json={"task_form_id": str(task_form_id), "handler": "farm_activity"},
-        )
-
-    assert resp.status_code == 200
-    start_mock.assert_awaited_once()
-    offer_mock.assert_not_called()
-
-
 # --- _push dispatch --------------------------------------------------------
 
 
@@ -461,3 +440,83 @@ async def test_push_dispatches_plain_text() -> None:
         await liff_tasks._push("Uabc", reply)
 
     mock.assert_awaited_once_with("Uabc", "พิมพ์คำตอบ")
+
+
+async def test_start_task_uses_the_tasks_own_form_not_the_one_in_the_body(
+    client: AsyncClient, task_form: TaskForm
+) -> None:
+    """A hand-made request naming another form (or handler) can't make the
+    bot walk through a form the caller was never given."""
+    _override_liff_user(uuid4())
+    reply = ConversationReply(
+        conversation_id=uuid4(), substate=ActiveSubstate.AWAITING_INPUT, text="คำถามแรก"
+    )
+
+    with (
+        patch(
+            "src.chat.liff.service.find_resumable_conversation",
+            AsyncMock(return_value=None),
+        ),
+        patch("src.chat.liff.load_chat_form", AsyncMock(return_value=MagicMock())) as load_mock,
+        patch("src.chat.liff.parent_picker.kind_for_handler", return_value=None) as kind_mock,
+        patch("src.chat.reuse.last_answer", AsyncMock(return_value=None)) as last_mock,
+        patch(
+            "src.chat.liff.service.start_conversation", AsyncMock(return_value=reply)
+        ) as start_mock,
+        patch("src.chat.liff.push_text", AsyncMock()),
+    ):
+        resp = await client.post(
+            f"/line/liff/tasks/{uuid4()}/start",
+            json={"task_form_id": str(uuid4()), "handler": "someone_elses_handler"},
+        )
+
+    assert resp.status_code == 200
+    load_mock.assert_awaited_once_with(None, str(task_form.form_id))
+    kind_mock.assert_called_once_with(None, "farm_activity")
+    assert last_mock.await_args.args[2] == "farm_activity"
+    assert start_mock.await_args.kwargs["task_form_id"] == task_form.form_id
+
+
+async def test_start_task_works_without_form_fields_in_the_body(client: AsyncClient) -> None:
+    _override_liff_user(uuid4())
+    reply = ConversationReply(
+        conversation_id=uuid4(), substate=ActiveSubstate.AWAITING_INPUT, text="คำถามแรก"
+    )
+
+    with (
+        patch(
+            "src.chat.liff.service.find_resumable_conversation",
+            AsyncMock(return_value=None),
+        ),
+        patch("src.chat.liff.load_chat_form", AsyncMock(return_value=MagicMock())),
+        patch("src.chat.liff.parent_picker.kind_for_handler", return_value=None),
+        patch("src.chat.reuse.last_answer", AsyncMock(return_value=None)),
+        patch(
+            "src.chat.liff.service.start_conversation", AsyncMock(return_value=reply)
+        ) as start_mock,
+        patch("src.chat.liff.push_text", AsyncMock()),
+    ):
+        resp = await client.post(f"/line/liff/tasks/{uuid4()}/start", json={})
+
+    assert resp.status_code == 200
+    start_mock.assert_awaited_once()
+
+
+async def test_start_task_on_a_task_not_for_the_caller_is_not_found(client: AsyncClient) -> None:
+    _override_liff_user(uuid4())
+
+    with (
+        patch("src.chat.liff._visible_task_form", AsyncMock(return_value=None)),
+        patch("src.chat.liff.service.find_resumable_conversation", AsyncMock()) as find_mock,
+        patch("src.chat.liff.service.start_conversation", AsyncMock()) as start_mock,
+        patch("src.chat.liff.push_text", AsyncMock()) as push_mock,
+    ):
+        resp = await client.post(
+            f"/line/liff/tasks/{uuid4()}/start",
+            json={"task_form_id": str(uuid4()), "handler": "farm_activity"},
+        )
+
+    assert resp.status_code == 404
+    find_mock.assert_not_called()
+    start_mock.assert_not_called()
+    push_mock.assert_not_called()

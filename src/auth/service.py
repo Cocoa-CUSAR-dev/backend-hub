@@ -10,7 +10,7 @@ from uuid import UUID
 
 from src import db
 from src.actor import Actor, Channel
-from src.auth import passwords, tokens
+from src.auth import attempts, passwords, tokens
 from src.auth.schemas import SessionUser, TokenPairOut
 from src.clock import utc_now_naive
 from src.config import settings
@@ -115,11 +115,25 @@ async def register(
         return await issue_session(session, user)
 
 
+async def _check_password(session: Session, login_name: str, password: str) -> UserRow:
+    """The account for this login name and password, or Unauthorized.
+
+    Wrong tries are counted per login name, known or not, and refused with
+    429 past attempts.LOGIN (docs-and-plan#360). A right password does not
+    reset the count, so a guesser can't clear it by signing in to an account
+    of their own in between.
+    """
+    await attempts.check(session, attempts.LOGIN, login_name)
+    user = await db.auth.user_by_login(session, login_name.strip())
+    if user is None or not await passwords.verify_password(password, user.password_hash):
+        await attempts.record(session, attempts.LOGIN, login_name)
+        raise Unauthorized(_WRONG_LOGIN)
+    return user
+
+
 async def login(session: Session, username: str, password: str) -> TokenPairOut:
     """`username` is the username or the email."""
-    user = await db.auth.user_by_login(session, username.strip())
-    if user is None or not await passwords.verify_password(password, user.password_hash):
-        raise Unauthorized(_WRONG_LOGIN)
+    user = await _check_password(session, username, password)
     async with transaction(session):
         return await issue_session(session, user)
 
@@ -203,9 +217,7 @@ async def line_link(session: Session, id_token: str, username: str, password: st
     """Link a LINE account to an existing account (username + password),
     then sign in. Replaces mobile-backend's POST /public/liff/link.
     """
-    user = await db.auth.user_by_login(session, username.strip())
-    if user is None or not await passwords.verify_password(password, user.password_hash):
-        raise Unauthorized(_WRONG_LOGIN)
+    user = await _check_password(session, username, password)
     claims = await liff.verify_for_any_channel(id_token)
     line_user_id = claims.get("sub")
     if not line_user_id:

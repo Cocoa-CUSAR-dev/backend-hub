@@ -25,17 +25,17 @@ from src.chat.constants import ActiveSubstate
 from src.chat.ui.schemas import QuickReplyOption
 from src.config import settings
 from src.database import Session, get_session
+from src.db.forms import TaskForm
 from src.exceptions import (
     InvalidLiffToken,
     LineAccountNotLinked,
+    NotFound,
     Unauthorized,
-    UpstreamServiceError,
 )
 from src.forms.detail import load_chat_form
 from src.line import liff, parent_picker
 from src.line.service import push_autofill_offer, push_confirm_prompt, push_text
 from src.tasks import service as tasks_service
-from src.tasks.client import fetch_last_answer
 from src.tasks.schemas import TaskOut
 
 router = APIRouter(prefix="/line/liff", tags=["liff"])
@@ -114,17 +114,28 @@ async def list_pending_tasks(liff_user: LiffUserDep, session: SessionDep) -> lis
 
 
 class StartTaskRequest(BaseModel):
-    """task_form_id and handler ride along from the same GET /tasks response
-    this is acting on -- same "the caller already has everything, no extra
-    lookup" convention router.py's "start" postback data encoding uses.
+    """Older LIFF pages still send task_form_id and handler from the GET /tasks
+    response. Both are accepted and ignored: the form is always the task's own
+    (docs-and-plan#354), so a hand-made request can't name another one.
     """
 
-    task_form_id: UUID
-    handler: str
+    task_form_id: UUID | None = None
+    handler: str | None = None
 
 
 class StartTaskResponse(BaseModel):
     pushed: bool
+
+
+async def _visible_task_form(session: Session, user_id: UUID, task_id: UUID) -> TaskForm | None:
+    """The task's own form, when the task is for this user (the task list's
+    rule) and has a form the chat can fill; None otherwise."""
+    if not await db.tasks.task_visible_to(session, user_id, task_id):
+        return None
+    task_form = await db.forms.form_of_task(session, task_id)
+    if task_form is None or task_form.handler is None:
+        return None
+    return task_form
 
 
 @router.post("/tasks/{task_id}/start")
@@ -148,6 +159,11 @@ async def start_task(
     """
     user_id = liff_user.user_id
     to = liff_user.line_user_id
+    task_form = await _visible_task_form(session, user_id, task_id)
+    if task_form is None or task_form.handler is None:
+        raise NotFound("No form for this task")
+    task_form_id = task_form.form_id
+    handler = task_form.handler
 
     existing = await service.find_resumable_conversation(session, user_id=user_id, task_id=task_id)
     if existing is not None:
@@ -156,8 +172,8 @@ async def start_task(
         await _push(to, reply)
         return StartTaskResponse(pushed=True)
 
-    form = await load_chat_form(session, str(body.task_form_id))
-    parent_kind = await parent_picker.kind_for_handler(session, body.handler)
+    form = await load_chat_form(session, str(task_form_id))
+    parent_kind = await parent_picker.kind_for_handler(session, handler)
     parent_choices = None
     if parent_kind is not None:
         if not parent_picker.has_picker(parent_kind):
@@ -168,33 +184,18 @@ async def start_task(
             await push_text(to, parent_picker.EMPTY_PROMPT[parent_kind])
             return StartTaskResponse(pushed=True)
     else:
-        try:
-            last_answer = await fetch_last_answer(user_id=str(user_id), handler=body.handler)
-        except UpstreamServiceError:
-            logger.warning(
-                "fetch_last_answer failed for handler=%s on LIFF start -- starting fresh, no offer",
-                body.handler,
-                exc_info=True,
-            )
-            last_answer = None
+        last_answer = await reuse.last_answer(session, user_id, handler)
         if last_answer is not None:
-            preview = ""
-            try:
-                offer_questions = service.questions_from_form(form)
-                sanitized_preview = await reuse.sanitize_for_autofill(last_answer, offer_questions)
-                preview = reuse.format_autofill_preview(sanitized_preview, offer_questions)
-            except UpstreamServiceError:
-                logger.warning(
-                    "sanitize_for_autofill failed for handler=%s while building the LIFF "
-                    "offer preview -- showing the offer without one",
-                    body.handler,
-                    exc_info=True,
-                )
+            offer_questions = service.questions_from_form(form)
+            sanitized_preview = await reuse.sanitize_for_autofill(
+                session, last_answer, offer_questions
+            )
+            preview = reuse.format_autofill_preview(sanitized_preview, offer_questions)
             await push_autofill_offer(
                 to,
                 task_id=str(task_id),
-                task_form_id=str(body.task_form_id),
-                handler=body.handler,
+                task_form_id=str(task_form_id),
+                handler=handler,
                 preview=preview,
             )
             return StartTaskResponse(pushed=True)
@@ -203,7 +204,7 @@ async def start_task(
         session,
         user_id=user_id,
         task_id=task_id,
-        task_form_id=body.task_form_id,
+        task_form_id=task_form_id,
         form=form,
         parent_kind=parent_kind,
         parent_choices=parent_choices,

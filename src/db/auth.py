@@ -10,6 +10,8 @@ Owns:
     auth.line_link_code
     auth.refresh_token
     auth.sso_used_token
+    auth.password_reset_code
+    auth.failed_attempt
 
 All SQL for these tables lives in this file and nowhere else (CONVENTIONS.md §2).
 Other code calls the functions here.
@@ -17,7 +19,7 @@ Other code calls the functions here.
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from uuid import UUID
 
 from sqlalchemy import text
@@ -46,6 +48,13 @@ class RefreshTokenRow:
     expires_at: datetime
     used_at: datetime | None
     revoked_at: datetime | None
+
+
+@dataclass(frozen=True, slots=True)
+class ResetCodeRow:
+    password_reset_code_id: UUID
+    code_hash: str
+    attempts: int
 
 
 _USER_COLUMNS = """
@@ -155,6 +164,100 @@ async def set_password(session: AsyncSession, user_id: UUID, password_hash: str)
             " updated_at = now() WHERE user_id = :id"
         ),
         {"p": password_hash, "id": user_id},
+    )
+
+
+async def set_temporary_password(session: AsyncSession, user_id: UUID, password_hash: str) -> None:
+    """An admin hands over a password: the person must pick their own at the
+    next sign-in (must_reset_password)."""
+    await session.execute(
+        text(
+            "UPDATE auth.user_account SET password_hash = :p, is_password_reset = false,"
+            " is_requires_password_reset = true, updated_at = now() WHERE user_id = :id"
+        ),
+        {"p": password_hash, "id": user_id},
+    )
+
+
+# ---- forgot-password codes ---------------------------------------------------
+
+
+async def lock_account_for_reset(session: AsyncSession, user_id: UUID) -> None:
+    """Hold this account's row until the transaction ends, so parallel
+    "forgot password" requests count its codes one at a time."""
+    await session.execute(
+        text("SELECT user_id FROM auth.user_account WHERE user_id = :u FOR UPDATE"),
+        {"u": user_id},
+    )
+
+
+async def insert_reset_code(
+    session: AsyncSession,
+    user_id: UUID,
+    code_hash: str,
+    expires_at: datetime,
+    now: datetime,
+) -> None:
+    """A new code replaces any code of this user that is still live."""
+    await use_up_reset_codes(session, user_id, now)
+    await session.execute(
+        text(
+            "INSERT INTO auth.password_reset_code (user_id, code_hash, expires_at, created_at)"
+            " VALUES (:u, :h, :e, :now)"
+        ),
+        {"u": user_id, "h": code_hash, "e": expires_at, "now": now},
+    )
+
+
+async def count_reset_codes_since(session: AsyncSession, user_id: UUID, since: datetime) -> int:
+    count = (
+        await session.execute(
+            text(
+                "SELECT count(*) FROM auth.password_reset_code"
+                " WHERE user_id = :u AND created_at >= :since"
+            ),
+            {"u": user_id, "since": since},
+        )
+    ).scalar_one()
+    return int(count)
+
+
+async def live_reset_code(
+    session: AsyncSession, user_id: UUID, now: datetime
+) -> ResetCodeRow | None:
+    """The newest code of this user that is not used and not expired, locked."""
+    row = (
+        await session.execute(
+            text(
+                "SELECT password_reset_code_id, code_hash, attempts"
+                " FROM auth.password_reset_code"
+                " WHERE user_id = :u AND used_at IS NULL AND expires_at > :now"
+                " ORDER BY created_at DESC LIMIT 1 FOR UPDATE"
+            ),
+            {"u": user_id, "now": now},
+        )
+    ).first()
+    return ResetCodeRow(**row._mapping) if row is not None else None
+
+
+async def count_reset_attempt(session: AsyncSession, code_id: UUID) -> None:
+    await session.execute(
+        text(
+            "UPDATE auth.password_reset_code SET attempts = attempts + 1"
+            " WHERE password_reset_code_id = :id"
+        ),
+        {"id": code_id},
+    )
+
+
+async def use_up_reset_codes(session: AsyncSession, user_id: UUID, now: datetime) -> None:
+    """Every code of this user that is still live can no longer be used."""
+    await session.execute(
+        text(
+            "UPDATE auth.password_reset_code SET used_at = :now"
+            " WHERE user_id = :u AND used_at IS NULL"
+        ),
+        {"u": user_id, "now": now},
     )
 
 
@@ -341,6 +444,15 @@ async def existing_user_ids(session: AsyncSession, user_ids: Sequence[UUID]) -> 
     return set(result.scalars())
 
 
+async def role_ids_of(session: AsyncSession, user_id: UUID) -> list[UUID]:
+    """The roles this user holds now."""
+    result = await session.execute(
+        text("SELECT role_id FROM auth.user_role WHERE user_id = :user_id"),
+        {"user_id": user_id},
+    )
+    return list(result.scalars())
+
+
 async def user_ids_with_any_role(session: AsyncSession, role_ids: Sequence[UUID]) -> set[UUID]:
     """Who holds at least one of these roles."""
     if not role_ids:
@@ -458,3 +570,39 @@ async def user_options(session: AsyncSession, query: str, *, limit: int) -> list
         UserOption(user_id=row.user_id, username=row.username, roles=list(row.roles))
         for row in result
     ]
+
+
+# ---- failed attempts (docs-and-plan#359, #360) ------------------------------
+# Wrong sign-in passwords and wrong researcher sign-up codes. `subject` is an
+# HMAC made by src/auth/attempts.py, never the typed text.
+
+_FAILED_ATTEMPT_KEEP = timedelta(days=1)
+
+
+async def record_failed_attempt(
+    session: AsyncSession, kind: str, subject: str, now: datetime
+) -> None:
+    """Keep one wrong try, and drop tries of this kind too old to count."""
+    await session.execute(
+        text("DELETE FROM auth.failed_attempt WHERE kind = :kind AND created_at < :old"),
+        {"kind": kind, "old": now - _FAILED_ATTEMPT_KEEP},
+    )
+    await session.execute(
+        text(
+            "INSERT INTO auth.failed_attempt (kind, subject, created_at)"
+            " VALUES (:kind, :subject, :now)"
+        ),
+        {"kind": kind, "subject": subject, "now": now},
+    )
+
+
+async def count_failed_attempts(
+    session: AsyncSession, kind: str, since: datetime, subject: str | None = None
+) -> int:
+    """Wrong tries of this kind since `since`: for one subject, or for all."""
+    sql = "SELECT count(*) FROM auth.failed_attempt WHERE kind = :kind AND created_at >= :since"
+    params: dict[str, object] = {"kind": kind, "since": since}
+    if subject is not None:
+        sql += " AND subject = :subject"
+        params["subject"] = subject
+    return int((await session.execute(text(sql), params)).scalar_one())

@@ -342,8 +342,13 @@ class FormEditIn(_CamelIn):
 
 
 class AnswerOut(_CamelOut):
+    """`answer_label`: for a choice question, the name the stored id stands for
+    (a farm's name for its farm_id); None for other questions, or when the
+    id no longer matches a choice. Show it in place of `answer` when set."""
+
     full_name: str
     answer: str
+    answer_label: str | None = None
 
 
 class QuestionAnswersOut(_CamelOut):
@@ -356,7 +361,9 @@ class QuestionAnswersOut(_CamelOut):
 class ReviewFieldOut(_CamelOut):
     """One question's answer inside a submission. `source` is how the chatbot
     got it ("llm_extracted" or "guided_flow"); None when it didn't come
-    through the chatbot. `editable`: whether a correction can handle its type."""
+    through the chatbot. `editable`: whether a correction can handle its type.
+    `value_label`: for a choice question, the name `value` stands for (as
+    AnswerOut.answer_label); `value` keeps the stored id."""
 
     field_name: str
     label: str
@@ -364,6 +371,7 @@ class ReviewFieldOut(_CamelOut):
     value: str | None
     source: str | None
     editable: bool
+    value_label: str | None = None
 
 
 class SubmissionOut(_CamelOut):
