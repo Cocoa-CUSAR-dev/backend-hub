@@ -93,6 +93,15 @@ class InvalidLineSignature(AppError):
     detail = "Invalid LINE webhook signature"
 
 
+class TooManyAttempts(AppError):
+    """Too many wrong passwords or sign-up codes in a short time
+    (docs-and-plan#359, #360). Said the same way whether or not the last try
+    was right, so a guesser learns nothing from it."""
+
+    status_code = status.HTTP_429_TOO_MANY_REQUESTS
+    detail = "ลองผิดหลายครั้งเกินไป กรุณารอสักครู่แล้วลองใหม่"
+
+
 class InvalidLiffToken(AppError):
     detail = "Invalid or expired LIFF ID token"
 

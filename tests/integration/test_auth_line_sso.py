@@ -11,8 +11,9 @@ from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src import db
-from src.auth import service
+from src.auth import attempts, service
 from src.chat import liff as liff_tasks
+from src.clock import utc_now_naive
 from src.config import settings
 from src.exceptions import InvalidLiffToken
 from tests.integration.auth_helpers import seed_user
@@ -67,6 +68,34 @@ async def test_link_needs_the_right_password_and_a_free_line_account(
         body["username"] = "0812000003"
         taken = await client.post(f"{AUTH}/line/link", json=body)
         assert taken.status_code == 409
+
+
+async def test_link_is_limited_like_sign_in(client: AsyncClient, db_session: AsyncSession) -> None:
+    """docs-and-plan#360: linking checks the password, so it shares the
+    sign-in limit for that name."""
+    await seed_user(db_session, "0812000009", "secret1")
+    for _ in range(attempts.LOGIN.per_subject):
+        await attempts.record(db_session, attempts.LOGIN, "0812000009")
+    body = {"id_token": "liff-tok", "username": "0812000009", "password": "secret1"}
+
+    with _line_says("Ulimited"):
+        response = await client.post(f"{AUTH}/line/link", json=body)
+
+    assert response.status_code == 429
+
+
+async def test_a_wrong_password_on_link_counts(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    await seed_user(db_session, "0812000010", "secret1")
+    body = {"id_token": "liff-tok", "username": "0812000010", "password": "wrong1"}
+
+    with _line_says("Ucounted"):
+        assert (await client.post(f"{AUTH}/line/link", json=body)).status_code == 401
+
+    since = utc_now_naive() - attempts.LOGIN.window
+    subject = attempts.subject_of("0812000010")
+    assert await db.auth.count_failed_attempts(db_session, "login", since, subject) == 1
 
 
 async def test_line_login_with_a_token_line_rejects(

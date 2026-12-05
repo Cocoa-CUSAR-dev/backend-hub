@@ -4,7 +4,9 @@ from httpx import AsyncClient
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.auth import service, tokens
+from src import db
+from src.auth import attempts, service, tokens
+from src.clock import utc_now_naive
 from tests.integration.auth_helpers import seed_user
 
 AUTH = "/api/v1/auth"
@@ -254,3 +256,72 @@ async def test_changing_the_email_needs_a_signed_in_person(
 ) -> None:
     response = await client.patch("/api/v1/me/account", json={"email": "a@test.com"})
     assert response.status_code == 401
+
+
+# ---- wrong-password limit (docs-and-plan#360) --------------------------------
+
+TOO_MANY = {"detail": "ลองผิดหลายครั้งเกินไป กรุณารอสักครู่แล้วลองใหม่"}
+
+
+async def _wrong_tries_already(session: AsyncSession, login: str, count: int) -> None:
+    for _ in range(count):
+        await attempts.record(session, attempts.LOGIN, login)
+
+
+async def test_the_try_after_the_last_allowed_wrong_one_is_refused_even_if_right(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    await seed_user(db_session, "0844444441", "right-pass")
+    await _wrong_tries_already(db_session, "0844444441", attempts.LOGIN.per_subject - 1)
+
+    last_wrong = await client.post(f"{AUTH}/login", json=_creds("0844444441", "nope00"))
+    right = await client.post(f"{AUTH}/login", json=_creds("0844444441", "right-pass"))
+
+    assert last_wrong.status_code == 401
+    assert right.status_code == 429
+    assert right.json() == TOO_MANY
+
+
+async def test_an_unknown_name_is_limited_the_same_way(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    await _wrong_tries_already(db_session, "0844444442", attempts.LOGIN.per_subject)
+
+    response = await client.post(f"{AUTH}/login", json=_creds("0844444442", "nope00"))
+
+    assert response.status_code == 429
+
+
+async def test_the_name_counts_whatever_its_case_or_spaces(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    await seed_user(db_session, "farmer.one", "right-pass")
+    await _wrong_tries_already(db_session, "FARMER.ONE", attempts.LOGIN.per_subject)
+
+    response = await client.post(f"{AUTH}/login", json=_creds(" farmer.one ", "right-pass"))
+
+    assert response.status_code == 429
+
+
+async def test_a_right_sign_in_does_not_wipe_the_count(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """Otherwise a guesser could reset the count by signing in once in between."""
+    await seed_user(db_session, "0844444443", "right-pass")
+    await _wrong_tries_already(db_session, "0844444443", 3)
+
+    ok = await client.post(f"{AUTH}/login", json=_creds("0844444443", "right-pass"))
+
+    assert ok.status_code == 200
+    since = utc_now_naive() - attempts.LOGIN.window
+    subject = attempts.subject_of("0844444443")
+    assert await db.auth.count_failed_attempts(db_session, "login", since, subject) == 3
+
+
+async def test_another_name_is_not_affected(client: AsyncClient, db_session: AsyncSession) -> None:
+    await seed_user(db_session, "0844444444", "right-pass")
+    await _wrong_tries_already(db_session, "0844444445", attempts.LOGIN.per_subject)
+
+    response = await client.post(f"{AUTH}/login", json=_creds("0844444444", "right-pass"))
+
+    assert response.status_code == 200

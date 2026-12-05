@@ -107,6 +107,20 @@ CREATE TABLE auth.password_reset_code (
 CREATE INDEX idx_password_reset_code_user_created
     ON auth.password_reset_code (user_id, created_at DESC);
 
+-- docs-and-plan#359, #360 (wrong passwords and sign-up codes): as in the
+-- database repo's V39.
+CREATE TABLE auth.failed_attempt (
+    failed_attempt_id uuid NOT NULL DEFAULT gen_random_uuid(),
+    kind character varying(32) NOT NULL,
+    subject character varying(64) NOT NULL,
+    created_at timestamp without time zone NOT NULL DEFAULT now(),
+    CONSTRAINT pk_failed_attempt PRIMARY KEY (failed_attempt_id)
+);
+CREATE INDEX idx_failed_attempt_kind_subject_created
+    ON auth.failed_attempt (kind, subject, created_at DESC);
+CREATE INDEX idx_failed_attempt_kind_created
+    ON auth.failed_attempt (kind, created_at);
+
 -- Role profiles: one row per user per role (multi-role). FKs to ref.* geo
 -- tables are left out -- this schema has no ref.* tables.
 CREATE TABLE agriculture.farmer (

@@ -61,7 +61,7 @@ There is one file per database schema. Each file's docstring lists exactly what 
 
 | `src/db/` file | Owns these tables |
 |---|---|
-| `auth.py` | `auth.user_account`, `user_role`, `role`, `role_permission`, `permission`, `line_identity`, `line_link_code`, `refresh_token`, `sso_used_token` |
+| `auth.py` | `auth.user_account`, `user_role`, `role`, `role_permission`, `permission`, `line_identity`, `line_link_code`, `refresh_token`, `sso_used_token`, `password_reset_code`, `failed_attempt` |
 | `forms.py` | `form.task_form`, `section`, `question`, `question_visibility`, `field_validation_rule`, `handler_registry`, `field_dependency` |
 | `tasks.py` | `form.task`, `assignment`, `task_recipient`, `task_recurrence`, `response`, `response_correction_log`, `diary_entry` |
 | `agriculture.py` | `agriculture.*`: `farmer`, `farm`, `farmer_farm`, `plot`, `plot_breed`, every `farm_*` handler table |

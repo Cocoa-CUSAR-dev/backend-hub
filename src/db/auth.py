@@ -11,6 +11,7 @@ Owns:
     auth.refresh_token
     auth.sso_used_token
     auth.password_reset_code
+    auth.failed_attempt
 
 All SQL for these tables lives in this file and nowhere else (CONVENTIONS.md §2).
 Other code calls the functions here.
@@ -18,7 +19,7 @@ Other code calls the functions here.
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from uuid import UUID
 
 from sqlalchemy import text
@@ -569,3 +570,39 @@ async def user_options(session: AsyncSession, query: str, *, limit: int) -> list
         UserOption(user_id=row.user_id, username=row.username, roles=list(row.roles))
         for row in result
     ]
+
+
+# ---- failed attempts (docs-and-plan#359, #360) ------------------------------
+# Wrong sign-in passwords and wrong researcher sign-up codes. `subject` is an
+# HMAC made by src/auth/attempts.py, never the typed text.
+
+_FAILED_ATTEMPT_KEEP = timedelta(days=1)
+
+
+async def record_failed_attempt(
+    session: AsyncSession, kind: str, subject: str, now: datetime
+) -> None:
+    """Keep one wrong try, and drop tries of this kind too old to count."""
+    await session.execute(
+        text("DELETE FROM auth.failed_attempt WHERE kind = :kind AND created_at < :old"),
+        {"kind": kind, "old": now - _FAILED_ATTEMPT_KEEP},
+    )
+    await session.execute(
+        text(
+            "INSERT INTO auth.failed_attempt (kind, subject, created_at)"
+            " VALUES (:kind, :subject, :now)"
+        ),
+        {"kind": kind, "subject": subject, "now": now},
+    )
+
+
+async def count_failed_attempts(
+    session: AsyncSession, kind: str, since: datetime, subject: str | None = None
+) -> int:
+    """Wrong tries of this kind since `since`: for one subject, or for all."""
+    sql = "SELECT count(*) FROM auth.failed_attempt WHERE kind = :kind AND created_at >= :since"
+    params: dict[str, object] = {"kind": kind, "since": since}
+    if subject is not None:
+        sql += " AND subject = :subject"
+        params["subject"] = subject
+    return int((await session.execute(text(sql), params)).scalar_one())
