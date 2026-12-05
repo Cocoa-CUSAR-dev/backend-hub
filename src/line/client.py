@@ -134,9 +134,7 @@ async def push(to: str, messages: Sequence[Message]) -> None:
     use it when a reply token is still valid.
     """
     async with AsyncApiClient(_configuration) as api:
-        await _messaging(api).push_message(
-            PushMessageRequest(to=to, messages=list(messages))
-        )
+        await _messaging(api).push_message(PushMessageRequest(to=to, messages=list(messages)))
 
 
 async def multicast(to: list[str], messages: Sequence[Message]) -> None:
