@@ -33,14 +33,23 @@ much cheaper there than on Windows.
 **Worked:** no duplicate answers from a double-tapped confirm; a failing LLM still got a reply
 and a diary; reminders that LINE rejected were sent on the next run and not again after that.
 
-## Against the proposed targets (30 farmers chatting at once)
+## Targets
 
-| Target | Result | Verdict |
+Set on 2026-12-05 by the owner of #337. Load: 30 farmers chatting at once. They apply to a
+deployment; the verdicts below are the local run, for orientation only.
+
+| Target | Local result | Local verdict |
 |---|---|---|
-| Webhook response p95 under 1 s | up to 1.13 s | Not met, narrowly (local server; on Vercel the response may wait for the processing) |
-| Reply p95 under 3 s without the LLM | 5.5-10 s (10 farmers: 1.5-2.9 s) | Not met (F1) |
-| Reply p95 under 8 s with the LLM | free text 12.2 s (10 farmers: 2.8 s) | Not met |
-| Errors under 1% | chat 0; LIFF had HTTP 500s | Chat met, LIFF not |
+| Webhook response p95 under 1 s | up to 1.13 s | Not met |
+| Reply without the LLM, p95 under 3 s | 5.5-10 s (10 farmers: 1.5-2.9 s) | Not met (F1) |
+| Reply with the LLM, p95 under 8 s | free text 12.2 s (10 farmers: 2.8 s) | Not met |
+| Diary push p95 under 20 s | 15.9 s | Met |
+| First webhook after 15+ min idle: reply under 5 s | not measured | - |
+| LIFF task list p95 under 1 s (20 farmers) | 8.4-14.1 s | Not met (F1) |
+| LIFF start and LINE sign-in p95 under 3 s (20 farmers) | 12-28 s | Not met (F1) |
+| One reminder run for 2,000 farmers under 30 s | 3.1 s | Met |
+| Duplicate messages or saved answers: none | F3, F4 | Not met |
+| Errors under 1% | chat 0%; LIFF had HTTP 500s | Chat met, LIFF not |
 
 ## Not measured
 
