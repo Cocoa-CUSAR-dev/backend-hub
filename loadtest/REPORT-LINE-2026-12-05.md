@@ -1,12 +1,92 @@
-# LINE load test report: 2026-12-05 (local)
+# LINE load test report: 2026-12-05 (Vercel preview and local)
 
 docs-and-plan#337. How to rerun: [LINE.md](LINE.md).
 
-**These are laptop numbers with a fake LINE and a fake LLM.** They show how the code behaves,
-not what farmers see on Vercel + Neon. The preview run, the real-service calibration and the
-cold start on a deployment are not done.
+Two sets of numbers, both with a **fake LINE and a fake LLM**:
 
-## Setup
+- **Vercel preview + Neon** (below): what the targets are judged on.
+- **Laptop** (from "Local setup" on): how the code behaves; used to find and explain problems.
+
+Calibration against a real LINE test channel and a real LLM is not done.
+
+## Vercel preview
+
+### Setup
+
+- Preview of `feat/line-loadtest-env` (code of backend-hub `dev` f0a529c plus the load test
+  changes), `ENVIRONMENT=staging`. Function region iad1.
+- Neon branch of the real database (us-east-2) with real LINE identities removed.
+- Stub on Render, free tier, Ohio. Driver on a Windows laptop, about 0.3 s round trip to a warm
+  `/health`; that is inside every ack and LIFF time.
+- 100 linked farmers, 3 open tasks. Stub delays: LINE 0.1 s, LLM 1 s unless stated.
+
+**Clock correction.** `reply:` and `push:` times compare the stub's clock with the driver's.
+The driver's clock was 1.59 s behind, measured after the runs (steady over 12 samples). The
+figures in this section have 1.59 s taken off; the files in [runs-line](runs-line/LOG.md) from
+2026-12-05 18:46 to 20:07 UTC are raw. `ack:`, LIFF and cron times use one clock and are as
+measured. The driver now measures and removes the difference itself.
+
+In the 19:42 UTC `cron` run, "LINE failing", "retry" and "already sent" had nothing to send (the
+burst before it had sent that day's reminders). The 19:44 run replaces it.
+
+### Against the targets
+
+| Target (p95) | Preview result | Verdict |
+|---|---|---|
+| Webhook response under 1 s | warm 0.3-0.4 s; first message after a new start 5.8-6.5 s; some steps 3.6-4.2 s with 30 farmers | Not met |
+| Reply without the LLM under 3 s (30 farmers) | most steps 0.4-1.1 s; confirm 4.4-4.6 s; "เริ่ม" 7.0-7.9 s | Not met for confirm and "เริ่ม" |
+| Reply with the LLM under 8 s | free text 1.8, 8.3 and 6.0 s in three runs | Not met in 1 of 3 runs |
+| Diary push under 20 s | 6.3-7.6 s (100 farmers at once: 6.5 s) | Met |
+| First webhook after 15+ min idle: reply under 5 s | ack 6.1 s, reply 7.4 s (one sample, over 20 min idle) | Not met |
+| LIFF task list under 1 s (20 farmers) | warm 0.7-0.8 s; first run 1.1 s with a LINE token | Met when warm |
+| LIFF start and LINE sign-in under 3 s | warm: start 1.0 s, sign-in 1.3 s; first run sign-in 6.8 s | Met when warm |
+| One reminder run for 2,000 farmers under 30 s | not run on the preview (100 farmers: about 1.5 s warm) | Not measured |
+| Duplicate messages or saved answers: none | redelivered event handled again (F3); two overlapping reminder runs sent 458 messages for 229 (F4) | Not met |
+| Errors under 1% | none, apart from 20 expected 409s when `/auth/line/link` was run a second time | Met |
+
+### Cold start
+
+- `/health` after a quiet spell: 5.4-6.8 s; the same request again: about 0.4 s. Connecting from
+  the driver to Vercel's edge alone took under 0.3 s, so the wait is behind the edge.
+- The first "เริ่ม" of a run is acknowledged in about 6 s even with one farmer; the next ones in
+  about 0.4 s.
+- With 30 or 100 farmers arriving at once, "เริ่ม" is also slow (30 farmers: ack 5.8-6.5 s in
+  all three runs; 100: 2.6 s). Probably new instances starting; not confirmed.
+- The very first run after seeding had one reply to "เริ่ม" after about 25 s. Cause not
+  established.
+
+### Findings on the preview
+
+| Finding | On the preview |
+|---|---|
+| F2 (`litellm` import) | Not measured directly. In the `slow` run the first LLM group (0.5 s stub delay) was slower than the 4 s group, which would fit |
+| F3 (redelivery) | Reproduced |
+| F4 (overlapping reminders) | Reproduced: exactly twice the messages |
+| F5 (hanging LLM, reply) | Reproduced: about 20 s |
+| F6 (hanging LLM, diary) | Reproduced: about 63 s, still delivered 10 of 10 |
+| F9 (database pool) | Not seen: one burst of 100 farmers, no errors. Locally it depended on timing |
+| F1 (SSL context per send) | Cost on Vercel not measured |
+| F7, F8 | F7 seen (5 events answered about 0.4 s apart); F8 not rechecked |
+
+Reminders: after LINE rejected every call, the next run sent all 229 messages and the one after
+sent none; with every 2nd call failing, 153 were sent and the next run sent the other 76.
+
+### Slow paths on the preview (10 farmers, p95 seconds)
+
+| LLM | free text | date in words | diary push |
+|---|---:|---:|---:|
+| 0.5 s (first group) | 7.5 | 6.7 | 2.4 |
+| 4 s | 4.9 | 5.0 | 5.3 |
+| failing | 7.8 | 3.6 | 4.2 |
+| 30 s (over timeout) | 20.4 | 20.1 | 62.7 |
+
+### What to fix first
+
+1. Hanging LLM (#373): the longest waits a farmer can see.
+2. Confirm and "เริ่ม" under load (#369, #368), then cold start, which has no issue yet.
+3. Duplicates (#371, #372).
+
+## Local setup
 
 - backend-hub `dev` (f0a529c) plus this branch, one uvicorn worker, Windows 11 laptop.
 - Postgres 16 in Docker with `tests/resources/schema.sql` plus the indexes from the `database`
@@ -34,10 +114,10 @@ much cheaper there than on Windows.
 **Worked:** no duplicate answers from a double-tapped confirm; a failing LLM still got a reply
 and a diary; reminders that LINE rejected were sent on the next run and not again after that.
 
-## Targets
+## Targets, local run
 
-Set on 2026-12-05 by the owner of #337. Load: 30 farmers chatting at once. They apply to a
-deployment; the verdicts below are the local run, for orientation only.
+Set on 2026-12-05 by the owner of #337. Load: 30 farmers chatting at once. The preview verdicts
+are above; these are the local run, for orientation only.
 
 | Target | Local result | Local verdict |
 |---|---|---|
@@ -54,7 +134,7 @@ deployment; the verdicts below are the local run, for orientation only.
 
 ## Not measured
 
-- Vercel preview + Neon, and cold start on a deployment.
+- One reminder run for 2,000 farmers on the preview.
 - Calibration against a real LINE test channel and a real LLM.
 - Query plans or per-statement timings.
 
