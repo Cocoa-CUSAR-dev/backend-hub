@@ -85,7 +85,8 @@ async def seed(db: asyncpg.Connection, n_users: int, n_tasks: int) -> None:
             "INSERT INTO form.field_validation_rule (field_name, validation_rule)"
             " VALUES ($1, $2::jsonb) ON CONFLICT DO NOTHING",
             field,
-            json.dumps({"type": kind}),
+            # The real schema refuses a rule without a message (database V16).
+            json.dumps({"type": kind, "errorMessage": "ค่าไม่ถูกต้อง กรุณากรอกใหม่"}),
         )
 
     tasks = []
@@ -190,7 +191,9 @@ async def run(args: argparse.Namespace) -> None:
         if args.cleanup:
             await cleanup(db)
         else:
-            await seed(db, args.users, args.tasks)
+            # All or nothing, so a failed run leaves no half-made data behind.
+            async with db.transaction():
+                await seed(db, args.users, args.tasks)
     finally:
         await db.close()
 
