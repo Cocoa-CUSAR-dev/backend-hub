@@ -89,7 +89,16 @@ __all__ = [
 _configuration = Configuration(access_token=settings.LINE_CHANNEL_ACCESS_TOKEN)
 _parser = WebhookParser(settings.LINE_CHANNEL_SECRET)
 
-_VERIFY_URL = "https://api.line.me/oauth2/v2.1/verify"
+_VERIFY_PATH = "/oauth2/v2.1/verify"
+
+
+def _messaging(api: AsyncApiClient) -> AsyncMessagingApi:
+    """The SDK's Messaging API pointed at LINE_API_BASE_URL. The SDK ignores
+    Configuration(host=...) for these calls and reads `line_base_path`.
+    """
+    messaging = AsyncMessagingApi(api)
+    messaging.line_base_path = settings.LINE_API_BASE_URL
+    return messaging
 
 
 # ---- the webhook -----------------------------------------------------------
@@ -115,7 +124,7 @@ def parse_events(body: str, signature: str) -> list[Event]:
 async def reply(reply_token: str, messages: Sequence[Message]) -> None:
     """Reply within the ~60s reply-token window -- free, not a push."""
     async with AsyncApiClient(_configuration) as api:
-        await AsyncMessagingApi(api).reply_message(
+        await _messaging(api).reply_message(
             ReplyMessageRequest(replyToken=reply_token, messages=list(messages))
         )
 
@@ -125,9 +134,7 @@ async def push(to: str, messages: Sequence[Message]) -> None:
     use it when a reply token is still valid.
     """
     async with AsyncApiClient(_configuration) as api:
-        await AsyncMessagingApi(api).push_message(
-            PushMessageRequest(to=to, messages=list(messages))
-        )
+        await _messaging(api).push_message(PushMessageRequest(to=to, messages=list(messages)))
 
 
 async def multicast(to: list[str], messages: Sequence[Message]) -> None:
@@ -135,7 +142,7 @@ async def multicast(to: list[str], messages: Sequence[Message]) -> None:
     caller's job). Billed differently from looping `push`.
     """
     async with AsyncApiClient(_configuration) as api:
-        await AsyncMessagingApi(api).multicast(MulticastRequest(to=to, messages=list(messages)))
+        await _messaging(api).multicast(MulticastRequest(to=to, messages=list(messages)))
 
 
 # ---- rich menus ------------------------------------------------------------
@@ -158,7 +165,7 @@ async def create_rich_menu(
         areas=[RichMenuArea(bounds=bounds, action=action) for bounds, action in areas],
     )
     async with AsyncApiClient(_configuration) as api:
-        response = await AsyncMessagingApi(api).create_rich_menu(request)
+        response = await _messaging(api).create_rich_menu(request)
     return str(response.rich_menu_id)
 
 
@@ -177,12 +184,12 @@ async def set_default_rich_menu(rich_menu_id: str) -> None:
     linked via link_rich_menu_to_user.
     """
     async with AsyncApiClient(_configuration) as api:
-        await AsyncMessagingApi(api).set_default_rich_menu(rich_menu_id)
+        await _messaging(api).set_default_rich_menu(rich_menu_id)
 
 
 async def link_rich_menu_to_user(user_id: str, rich_menu_id: str) -> None:
     async with AsyncApiClient(_configuration) as api:
-        await AsyncMessagingApi(api).link_rich_menu_id_to_user(user_id, rich_menu_id)
+        await _messaging(api).link_rich_menu_id_to_user(user_id, rich_menu_id)
 
 
 # ---- LIFF ------------------------------------------------------------------
@@ -198,7 +205,7 @@ async def verify_id_token(id_token: str, channel_id: str) -> dict[str, Any]:
     """
     async with httpx.AsyncClient() as http:
         response = await http.post(
-            _VERIFY_URL,
+            f"{settings.LINE_API_BASE_URL}{_VERIFY_PATH}",
             data={"id_token": id_token, "client_id": channel_id},
         )
 

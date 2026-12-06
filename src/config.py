@@ -74,6 +74,10 @@ class Settings(BaseSettings):
     LINE_CHANNEL_SECRET: str
     LINE_CHANNEL_ACCESS_TOKEN: str
     LIFF_ID: str = ""
+    # Where Messaging API and ID-token calls go. Only a load test changes it, to
+    # point at loadtest/line_stub.py; refused in production, because the channel
+    # access token is sent there.
+    LINE_API_BASE_URL: str = "https://api.line.me"
     # LINE Login channels whose LIFF ID tokens may sign in through
     # POST /api/v1/auth/line/*, besides the one LIFF_ID belongs to -- e.g.
     # the mobile app's own LIFF link page if it lives on another channel.
@@ -149,6 +153,15 @@ class Settings(BaseSettings):
         on_vercel = deployed_as.get(self.VERCEL_ENV)
         if on_vercel is not None and not self.ENVIRONMENT.is_deployed:
             self.ENVIRONMENT = on_vercel
+        return self
+
+    @model_validator(mode="after")
+    def _real_line_in_production(self) -> "Settings":
+        if (
+            self.ENVIRONMENT == Environment.PRODUCTION
+            and self.LINE_API_BASE_URL != "https://api.line.me"
+        ):
+            raise ValueError("LINE_API_BASE_URL can't be changed in production")
         return self
 
     @property

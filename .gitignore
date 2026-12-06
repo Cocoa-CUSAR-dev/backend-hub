@@ -17,3 +17,4 @@ coverage.json
 # Load-test accounts and results (loadtest/seed.py, locust --csv)
 loadtest/users.json
 loadtest/results/
+loadtest/line_users.json

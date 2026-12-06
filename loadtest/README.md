@@ -1,5 +1,8 @@
 # Load test (docs-and-plan#322, #333)
 
+**LINE side** (webhook, chat, LIFF, reminders), with a fake LINE and LLM: see
+[LINE.md](LINE.md). The rest of this file covers the web and mobile API.
+
 A repeatable load test for backend-hub's web and mobile routes, with [Locust](https://locust.io).
 Results and findings: [REPORT.md](REPORT.md). Every run: [runs/LOG.md](runs/LOG.md).
 
