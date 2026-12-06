@@ -522,3 +522,60 @@ async def test_update_of_unknown_schedule_raises(db_session: AsyncSession) -> No
         pass
     else:
         raise AssertionError("expected ReminderNotFound")
+
+
+async def test_someone_who_got_the_role_after_the_task_was_made_owes_it(
+    db_session: AsyncSession,
+) -> None:
+    """docs-and-plan#348: the task is aimed at farmers and was assigned to the
+    two farmers there were; a third who becomes a farmer later owes it too,
+    and the processor still doesn't."""
+    task_id, a, b, p, farmer_role, _ = await _setup_three_users(db_session)
+    await db_session.execute(
+        text(
+            "INSERT INTO form.task_recipient (task_id, recipient_type, role_id)"
+            " VALUES (:t, 'ROLE', :r)"
+        ),
+        {"t": task_id, "r": farmer_role},
+    )
+    for user in (a, b):
+        await db_session.execute(
+            text("INSERT INTO form.assignment (task_id, user_id) VALUES (:t, :u)"),
+            {"t": task_id, "u": user},
+        )
+    late = await seed_user_with_line_identity(db_session, line_user_id="Ufarmer_late", roles=())
+    await _give_role(db_session, late, farmer_role)
+
+    owing = await users_owing_task(db_session, task_id, _NOW)
+
+    assert set(owing) == {a, b, late}
+
+
+async def test_schedule_stays_on_while_someone_may_still_get_the_role(
+    db_session: AsyncSession,
+) -> None:
+    """docs-and-plan#348: nobody holds the role yet, so nobody owes the task,
+    but whoever gets it before the task closes must still be reminded."""
+    creator = await seed_user_with_line_identity(db_session, line_user_id="Ucreator", roles=())
+    task_id, _ = await seed_task_form(db_session, open_at=_PAST)
+    role = await _seed_role(db_session, "newcomer")
+    await db_session.execute(
+        text(
+            "INSERT INTO form.task_recipient (task_id, recipient_type, role_id)"
+            " VALUES (:t, 'ROLE', :r)"
+        ),
+        {"t": task_id, "r": role},
+    )
+    schedule_id = await _seed_schedule(db_session, task_id=task_id, created_by=creator)
+
+    with patch("src.reminders.jobs.multicast_text_batched", new=_all_succeed()) as multicast:
+        await _run_reminder_check(db_session, _NOW)
+        multicast.assert_not_awaited()
+        assert await _is_active(db_session, schedule_id)
+
+        await _give_role(db_session, creator, role)
+        await db_session.commit()
+        await _run_reminder_check(db_session, _NOW)
+
+    multicast.assert_awaited_once()
+    assert multicast.await_args.args[0] == ["Ucreator"]

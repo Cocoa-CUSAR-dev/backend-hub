@@ -8,6 +8,7 @@ the team's env registry sheet in the same PR.
 from enum import StrEnum
 from typing import Literal
 
+from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -32,10 +33,14 @@ class Settings(BaseSettings):
     # Swagger UI (/docs), ReDoc (/redoc) and /openapi.json. Unset means "on
     # everywhere except production"; set true/false to force it.
     API_DOCS_ENABLED: bool | None = None
-    # Set by Vercel itself on every deployment. Only main.py's lifespan reads
-    # it: the in-process scheduler can't run on serverless (see
+    # Set by Vercel itself on every deployment. main.py's lifespan reads it:
+    # the in-process scheduler can't run on serverless (see
     # src/jobs/router.py), so it is skipped there.
     VERCEL: str = ""
+    # Also set by Vercel: "production", "preview" or "development" (`vercel
+    # dev`). On the first two, ENVIRONMENT can't be local or testing -- see
+    # _deployed_on_vercel below.
+    VERCEL_ENV: str = ""
 
     # ---- database -------------------------------------------------------
     DATABASE_URL: str
@@ -69,6 +74,10 @@ class Settings(BaseSettings):
     LINE_CHANNEL_SECRET: str
     LINE_CHANNEL_ACCESS_TOKEN: str
     LIFF_ID: str = ""
+    # Where Messaging API and ID-token calls go. Only a load test changes it, to
+    # point at loadtest/line_stub.py; refused in production, because the channel
+    # access token is sent there.
+    LINE_API_BASE_URL: str = "https://api.line.me"
     # LINE Login channels whose LIFF ID tokens may sign in through
     # POST /api/v1/auth/line/*, besides the one LIFF_ID belongs to -- e.g.
     # the mobile app's own LIFF link page if it lives on another channel.
@@ -108,17 +117,62 @@ class Settings(BaseSettings):
     R2_SECRET_ACCESS_KEY: str = ""
     R2_BUCKET: str = ""
 
+    # ---- email (forgot-password codes) ------------------------------------
+    # Any SMTP provider. Leave SMTP_HOST or MAIL_FROM blank and no email is
+    # sent; the code still goes through LINE, and an admin can still reset a
+    # password by hand. SMTP_PORT 465 means TLS from the start, any other port
+    # means STARTTLS. SMTP_USER / SMTP_PASSWORD are optional (a relay may not
+    # ask for a login).
+    SMTP_HOST: str = ""
+    SMTP_PORT: int = 587
+    SMTP_USER: str = ""
+    SMTP_PASSWORD: str = ""
+    MAIL_FROM: str = ""
+    # How long a forgot-password code can be used.
+    RESET_CODE_TTL_SECONDS: int = 900
+
     # ---- error tracking (X-2d) ------------------------------------------
     # Blank DSN disables the SDK entirely. No separate SENTRY_ENVIRONMENT:
     # main.py passes ENVIRONMENT.value straight through.
     SENTRY_DSN: str = ""
     SENTRY_TRACES_SAMPLE_RATE: float = 0.0
 
+    @model_validator(mode="after")
+    def _deployed_on_vercel(self) -> "Settings":
+        """A Vercel deployment is deployed, whatever ENVIRONMENT says.
+
+        Left unset (or copied from .env.sample as "local"), ENVIRONMENT made a
+        deployment behave like a laptop: the unauthenticated
+        /conversation/test/* routes were registered, the API docs were on,
+        forgot-password codes could be logged, and Sentry tagged every event
+        "local". Vercel's own VERCEL_ENV decides instead: production ->
+        PRODUCTION, preview -> STAGING. An explicit staging or production is
+        kept as it is.
+        """
+        deployed_as = {"production": Environment.PRODUCTION, "preview": Environment.STAGING}
+        on_vercel = deployed_as.get(self.VERCEL_ENV)
+        if on_vercel is not None and not self.ENVIRONMENT.is_deployed:
+            self.ENVIRONMENT = on_vercel
+        return self
+
+    @model_validator(mode="after")
+    def _real_line_in_production(self) -> "Settings":
+        if (
+            self.ENVIRONMENT == Environment.PRODUCTION
+            and self.LINE_API_BASE_URL != "https://api.line.me"
+        ):
+            raise ValueError("LINE_API_BASE_URL can't be changed in production")
+        return self
+
     @property
     def r2_configured(self) -> bool:
         return all(
             (self.R2_ACCOUNT_ID, self.R2_ACCESS_KEY_ID, self.R2_SECRET_ACCESS_KEY, self.R2_BUCKET)
         )
+
+    @property
+    def email_configured(self) -> bool:
+        return bool(self.SMTP_HOST and self.MAIL_FROM)
 
     @property
     def docs_enabled(self) -> bool:

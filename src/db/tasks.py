@@ -24,6 +24,9 @@ from uuid import UUID
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src import clock
+from src.db import auth
+
 
 @dataclass(frozen=True, slots=True)
 class TaskRow:
@@ -63,15 +66,47 @@ class ResponseRow:
     answer: dict[str, Any] | None
 
 
-# Who may see a task: a task with assignment rows is only for those people;
-# a task with none is for everyone (every task from before assignments
-# existed). One copy, used by the task list and by the single-task reads.
+# Who may see a task (docs-and-plan#348). One copy, used by the task list
+# and by the single-task reads:
+#   - someone it was assigned to (form.assignment, written when it was made);
+#   - anyone its recipient rules aim at *now*: a "ROLE" rule matches whoever
+#     holds that role today, so a farmer who signs up after a task for all
+#     farmers was made still sees it (the assignment rows are a snapshot).
+#     A rule alone does not reach back: once the task has closed it shows only
+#     to those who answered it, so a newcomer does not get a list of old tasks
+#     marked overdue;
+#   - everyone, when it has neither rules nor assignments (every task from
+#     before assignments existed). A task aimed at a role nobody held yet has
+#     rules and no assignments: it is for that role, not for everyone.
+# :role_ids is the user's roles (db.auth.role_ids_of): auth.user_role is
+# db.auth's table, so it is passed in rather than joined here.
 _VISIBLE_TO_USER = """
     (
-        NOT EXISTS (SELECT 1 FROM form.assignment a WHERE a.task_id = t.task_id)
-        OR EXISTS (
+        EXISTS (
             SELECT 1 FROM form.assignment a
             WHERE a.task_id = t.task_id AND a.user_id = :user_id
+        )
+        OR (
+            EXISTS (
+                SELECT 1 FROM form.task_recipient r
+                WHERE r.task_id = t.task_id
+                  AND (
+                      (r.recipient_type = 'USER' AND r.user_id = :user_id)
+                      OR (r.recipient_type = 'ROLE' AND r.role_id = ANY(CAST(:role_ids AS uuid[])))
+                  )
+            )
+            AND (
+                t.close_at IS NULL
+                OR t.close_at >= :now
+                OR EXISTS (
+                    SELECT 1 FROM form.response a
+                    WHERE a.task_log_id = t.task_id AND a.user_id = :user_id
+                )
+            )
+        )
+        OR (
+            NOT EXISTS (SELECT 1 FROM form.assignment a WHERE a.task_id = t.task_id)
+            AND NOT EXISTS (SELECT 1 FROM form.task_recipient r WHERE r.task_id = t.task_id)
         )
     )
 """
@@ -85,12 +120,10 @@ async def tasks_for_user(
     limit: int,
     offset: int,
 ) -> list[TaskRow]:
-    """The tasks a user can see, newest first, and whether they answered each.
-
-    Visibility: a task with assignment rows is only for those people; a task
-    with none is for everyone (every task from before assignments existed).
-    `open_on` keeps only tasks opening on that day.
+    """The tasks a user can see (_VISIBLE_TO_USER), newest first, and whether
+    they answered each. `open_on` keeps only tasks opening on that day.
     """
+    role_ids = await auth.role_ids_of(session, user_id)
     result = await session.execute(
         text(
             f"""
@@ -111,7 +144,14 @@ async def tasks_for_user(
             LIMIT :limit OFFSET :offset
             """
         ),
-        {"user_id": user_id, "open_on": open_on, "limit": limit, "offset": offset},
+        {
+            "user_id": user_id,
+            "role_ids": role_ids,
+            "now": clock.bangkok_now().replace(tzinfo=None),
+            "open_on": open_on,
+            "limit": limit,
+            "offset": offset,
+        },
     )
     return [TaskRow(**row._mapping) for row in result]
 
@@ -128,7 +168,8 @@ async def task_window(session: AsyncSession, task_id: UUID) -> TaskWindow | None
 
 
 async def assignee_ids(session: AsyncSession, task_id: UUID) -> list[UUID]:
-    """Who the task is assigned to. Empty means it is for everyone."""
+    """Who the task is assigned to. Empty means it is for everyone only when
+    the task has no recipient rules either (_VISIBLE_TO_USER)."""
     result = await session.execute(
         text("SELECT user_id FROM form.assignment WHERE task_id = :task_id"),
         {"task_id": task_id},
@@ -171,6 +212,7 @@ async def response_counts_by_form(session: AsyncSession) -> dict[UUID, int]:
 async def task_visible_to(session: AsyncSession, user_id: UUID, task_id: UUID) -> bool:
     """Whether the task exists and this user may see it (same rule as the
     task list)."""
+    role_ids = await auth.role_ids_of(session, user_id)
     found = await session.execute(
         text(
             f"""
@@ -180,7 +222,12 @@ async def task_visible_to(session: AsyncSession, user_id: UUID, task_id: UUID) -
             )
             """
         ),
-        {"user_id": user_id, "task_id": task_id},
+        {
+            "user_id": user_id,
+            "role_ids": role_ids,
+            "task_id": task_id,
+            "now": clock.bangkok_now().replace(tzinfo=None),
+        },
     )
     return bool(found.scalar())
 

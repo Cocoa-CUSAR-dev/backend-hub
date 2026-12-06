@@ -3,7 +3,7 @@
 > Read this once before your first PR, and keep it open while reviewing.
 > `AGENTS.md` points here, so AI coding tools follow the same rules.
 
-This repo is becoming **the one backend**. The Kotlin `web-backend` and the Go `mobile-backend` are being moved into it, next to the LINE chatbot that already lives here. Until that is finished, some code still follows the old layout. Section 13 explains how the rules apply to it.
+This repo is **the one backend**. The Kotlin `web-backend` and the Go `mobile-backend` were moved into it, next to the LINE chatbot that already lived here, and are retired (docs-and-plan#257, #267). Section 13 explains how the rules apply to code written before them.
 
 ## The one rule behind all the others
 
@@ -38,6 +38,7 @@ src/
 ├── line/client.py       # the ONLY file that imports linebot          (to be created)
 ├── llm/client.py        # the ONLY file that imports litellm
 ├── r2/client.py         # the ONLY file that imports boto3             (to be created)
+├── mailer/client.py     # the ONLY file that imports smtplib
 │
 ├── <feature>/           # auth/ me/ forms/ tasks/ agriculture/ collection/ processing/
 │   │                    # ref/ analytics/ reports/ diary/ reminders/ notifications/ admin/
@@ -60,7 +61,7 @@ There is one file per database schema. Each file's docstring lists exactly what 
 
 | `src/db/` file | Owns these tables |
 |---|---|
-| `auth.py` | `auth.user_account`, `user_role`, `role`, `role_permission`, `permission`, `line_identity`, `line_link_code`, `refresh_token`, `sso_used_token` |
+| `auth.py` | `auth.user_account`, `user_role`, `role`, `role_permission`, `permission`, `line_identity`, `line_link_code`, `refresh_token`, `sso_used_token`, `password_reset_code`, `failed_attempt` |
 | `forms.py` | `form.task_form`, `section`, `question`, `question_visibility`, `field_validation_rule`, `handler_registry`, `field_dependency` |
 | `tasks.py` | `form.task`, `assignment`, `task_recipient`, `task_recurrence`, `response`, `response_correction_log`, `diary_entry` |
 | `agriculture.py` | `agriculture.*`: `farmer`, `farm`, `farmer_farm`, `plot`, `plot_breed`, every `farm_*` handler table |
@@ -135,6 +136,7 @@ Several writes that must succeed together go inside `async with transaction(sess
   | `read:profile:own` | read my own profile | admin, researcher, farmer, hub_collector, processor | baseline, V24, V32 |
   | `update:profile:own` | edit my profiles | admin, researcher, farmer, hub_collector, processor | baseline, V32 |
   | `create:user:any` | create researcher/admin accounts | admin | baseline |
+  | `update:password:any` | set a temporary password for any account | admin | V37 |
   | `update:role:any` | grant/remove researcher, admin | admin | V32 |
   | `read:researcher:all` / `update:researcher:any` / `delete:researcher:any` | manage researchers | admin | baseline |
   | `read:researcher:own` / `create:researcher:own` | my researcher record | researcher | baseline |
@@ -232,7 +234,7 @@ Several writes that must succeed together go inside `async with transaction(sess
 |---|---|
 | SQL / `sqlalchemy` only in `src/db/` (+ `database.py`) | `scripts/check_conventions.py` |
 | A `schema.table` in SQL appears only in the `src/db/` file that owns it, and no two files claim the same table | `scripts/check_conventions.py` |
-| `linebot` / `litellm` / `boto3` / `httpx` only in their client file | `scripts/check_conventions.py` |
+| `linebot` / `litellm` / `boto3` / `smtplib` / `httpx` only in their client file | `scripts/check_conventions.py` |
 | `os.environ` only in `config.py`; clock reads only in `clock.py`; `HTTPException` only in `router.py` | `scripts/check_conventions.py` |
 | Lint, format, types, tests | ruff · mypy · pytest |
 

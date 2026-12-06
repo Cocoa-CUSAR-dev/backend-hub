@@ -29,7 +29,10 @@ from src.forms.schemas import FormDetail
 
 logger = logging.getLogger(__name__)
 
-TEST_USERNAME = "farmer01"  # existing farmer-role account in the dev DB
+# The account the dev chat page talks as, first one found: "farmer01" in the
+# team's shared dev DB, "test_farmer_1" in a fresh DB seeded with the
+# database repo's seed/mock_forms.sql (docs-and-plan#352).
+TEST_USERNAMES = ("farmer01", "test_farmer_1")
 
 # The 4 "standalone" handlers (task-dissection-design.md) -- own generated
 # PK, no parent-row dependency. Deliberately excludes the 5 "blocked"
@@ -154,9 +157,11 @@ async def load_form_detail(session: Session, task_form_id: UUID) -> FormDetail:
 
 
 async def resolve_test_user_id(session: Session) -> UUID:
-    user = await db.auth.user_by_username(session, TEST_USERNAME)
-    if user is None:
-        raise ConversationNotFound(
-            f"Seed user '{TEST_USERNAME}' not found -- run database/seed/mock_forms.sql first"
-        )
-    return user.user_id
+    for username in TEST_USERNAMES:
+        user = await db.auth.user_by_username(session, username)
+        if user is not None:
+            return user.user_id
+    names = " or ".join(f"'{u}'" for u in TEST_USERNAMES)
+    raise ConversationNotFound(
+        f"No test user ({names}) -- run the database repo's seed/mock_forms.sql first"
+    )

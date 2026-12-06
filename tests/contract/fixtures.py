@@ -168,8 +168,10 @@ def mask(value: Any, known: set[str], today: date) -> Any:
         if _JWT.match(value):
             return "<token>"
         m = _DATETIME.match(value)
-        # A time from the last day is "now" (a row the request created).
-        if m and date.fromisoformat(m.group(1)) >= today - timedelta(days=1):
+        # A time within a day of `today` is "now" (a row the request created).
+        # Not every later time: a seeded close date would then be masked only
+        # until it passed, and the comparison would start failing that day.
+        if m and abs(date.fromisoformat(m.group(1)) - today) <= timedelta(days=1):
             return "<now>"
     return value
 

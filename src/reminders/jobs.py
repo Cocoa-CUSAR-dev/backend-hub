@@ -43,6 +43,8 @@ async def _run_reminder_check(session: Session, now: datetime) -> None:
             session, reminder.task_id, naive_now, schedule_id=reminder.schedule_id
         )
         if not owing:
+            if await service.someone_may_still_join(session, reminder.task_id, naive_now):
+                continue
             # Nobody left who hasn't submitted this task -- turn the
             # schedule off instead of checking it again every day forever.
             # (web-app UI: "farmer completed the task" auto-deactivate.)

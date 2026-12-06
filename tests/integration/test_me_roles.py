@@ -7,6 +7,9 @@ from httpx import AsyncClient
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src import db
+from src.auth import attempts
+from src.clock import utc_now_naive
 from tests.integration.auth_helpers import seed_role, seed_user
 
 AUTH = "/api/v1/auth"
@@ -144,6 +147,65 @@ async def test_researcher_signs_up_with_the_code(
     )
     assert right.status_code == 201
     assert right.json()["user"]["roles"] == ["researcher"]
+
+
+RESEARCHER = {"first_name": "Ann", "last_name": "Lee", "organization": "CU"}
+
+
+async def _try_code(client: AsyncClient, pair: dict[str, Any], code: str) -> int:
+    response = await client.post(
+        f"{ME}/roles/researcher", json={**RESEARCHER, "signup_code": code}, headers=_bearer(pair)
+    )
+    return response.status_code
+
+
+async def test_researcher_code_stops_after_five_wrong_tries(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """docs-and-plan#359: the sixth try within the hour is refused, even with
+    the right code, so the code can't be guessed by trying many."""
+    await _seed_roles(db_session)
+    pair = await _new_account(client, "0811000020")
+
+    assert [await _try_code(client, pair, f"guess-{n}") for n in range(5)] == [403] * 5
+    refused = await client.post(
+        f"{ME}/roles/researcher",
+        json={**RESEARCHER, "signup_code": "test-researcher-code"},
+        headers=_bearer(pair),
+    )
+
+    assert refused.status_code == 429
+    assert refused.json() == {"detail": "ลองผิดหลายครั้งเกินไป กรุณารอสักครู่แล้วลองใหม่"}
+    me = (await client.get(ME, headers=_bearer(pair))).json()
+    assert me["roles"] == []
+
+
+async def test_researcher_code_stops_for_everyone_after_many_wrong_tries(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """Anyone can make accounts, so wrong codes across all of them count too."""
+    await _seed_roles(db_session)
+    for n in range(attempts.RESEARCHER_CODE.overall or 0):
+        await db.auth.record_failed_attempt(
+            db_session, attempts.RESEARCHER_CODE.kind, f"other-account-{n}", utc_now_naive()
+        )
+    await db_session.commit()  # the request runs on its own connection
+    pair = await _new_account(client, "0811000021")
+
+    assert await _try_code(client, pair, "test-researcher-code") == 429
+
+
+async def test_other_roles_are_not_limited_by_researcher_code_tries(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    await _seed_roles(db_session)
+    pair = await _new_account(client, "0811000022")
+    for n in range(5):
+        await _try_code(client, pair, f"guess-{n}")
+
+    added = await client.post(f"{ME}/roles/farmer", json=FARMER, headers=_bearer(pair))
+
+    assert added.status_code == 201
 
 
 async def test_edit_profile_only_for_a_role_i_hold(

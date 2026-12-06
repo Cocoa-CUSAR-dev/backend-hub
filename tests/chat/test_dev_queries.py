@@ -213,9 +213,30 @@ async def test_resolve_test_user_id_returns_the_seed_users_id() -> None:
     assert read.await_args.args[1] == "farmer01"
 
 
+async def test_resolve_test_user_id_falls_back_to_the_mock_forms_seed_user() -> None:
+    """docs-and-plan#352: a fresh DB seeded with seed/mock_forms.sql has
+    'test_farmer_1', not the shared dev DB's 'farmer01'."""
+    seeded = UserRow(
+        user_id=uuid.uuid4(),
+        username="test_farmer_1",
+        password_hash=None,
+        is_requires_password_reset=False,
+        is_password_reset=False,
+    )
+    found = {"test_farmer_1": seeded}
+    lookup = AsyncMock(side_effect=lambda _session, name: found.get(name))
+    with patch("src.db.auth.user_by_username", new=lookup):
+        assert await resolve_test_user_id(MagicMock()) == seeded.user_id
+
+    assert [c.args[1] for c in lookup.await_args_list] == ["farmer01", "test_farmer_1"]
+
+
 async def test_resolve_test_user_id_raises_when_seed_user_is_missing() -> None:
     with (
         patch("src.db.auth.user_by_username", new=AsyncMock(return_value=None)),
-        pytest.raises(ConversationNotFound),
+        pytest.raises(ConversationNotFound) as missing,
     ):
         await resolve_test_user_id(MagicMock())
+    # The message names both accounts and the seed that creates one.
+    assert "farmer01" in missing.value.detail and "test_farmer_1" in missing.value.detail
+    assert "seed/mock_forms.sql" in missing.value.detail

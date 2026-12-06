@@ -29,7 +29,7 @@
 
 - **No Alembic or any other migration tool.** Schema changes are Flyway migrations in the `database` repo (ADR 0005).
 - **Don't add lines to `scripts/conventions_baseline.txt`.** It lists legacy code and may only shrink (`--prune` after fixing one).
-- **Don't add new HTTP calls to Kotlin or Go.** The one that remains (`src/tasks/client.py`, Go's "use last answer") is replaced by a direct service call when `tasks.service.autofill` exists.
+- **Don't call the old Kotlin or Go backends.** They are retired (docs-and-plan#267); everything they did lives here now.
 - **Don't treat "some required slots still missing" as a trigger for `GuidedFlow`.** Only a genuine LLM failure or timeout (`LLMUnavailable`) does. The switch is two-way and can happen mid-conversation (`on_llm_recovered`).
 - **Don't use `BackgroundTasks` for anything where a silently lost task would hurt.** That belongs in the scheduler.
 - **Don't hand-roll LINE webhook signature verification.** `src/line/client.py`'s `parse_events` uses `WebhookParser`.
