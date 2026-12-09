@@ -3,6 +3,7 @@
 Owns:
     chat.conversation
     chat.conversation_answer
+    chat.line_webhook_event
 
 All SQL for these tables lives in this file and nowhere else (CONVENTIONS.md §2).
 Other code calls the functions here.
@@ -16,7 +17,7 @@ through a side session are here, and the service holds no SQL.
 
 import logging
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, cast
 from uuid import UUID
 
@@ -229,3 +230,30 @@ async def users_with_ai_answers(session: AsyncSession, task_id: UUID) -> list[UU
         .distinct()
     )
     return list(result.scalars().all())
+
+
+# ---- LINE webhook events already taken (docs-and-plan#371) -----------------
+
+_WEBHOOK_EVENT_KEEP = timedelta(days=1)
+
+
+async def claim_webhook_event(session: AsyncSession, webhook_event_id: str, now: datetime) -> bool:
+    """True the first time an event id is seen, False for a redelivery of it.
+
+    The primary key decides, so two instances given the same event at once
+    cannot both win. Rows older than a day are dropped: LINE stops
+    redelivering well before that.
+    """
+    await session.execute(
+        text("DELETE FROM chat.line_webhook_event WHERE received_at < :old"),
+        {"old": now - _WEBHOOK_EVENT_KEEP},
+    )
+    claimed = await session.execute(
+        text(
+            "INSERT INTO chat.line_webhook_event (webhook_event_id, received_at)"
+            " VALUES (:id, :now) ON CONFLICT (webhook_event_id) DO NOTHING"
+            " RETURNING webhook_event_id"
+        ),
+        {"id": webhook_event_id, "now": now},
+    )
+    return claimed.scalar_one_or_none() is not None
