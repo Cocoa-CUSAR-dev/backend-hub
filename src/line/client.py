@@ -17,6 +17,7 @@ event classes that callers need are re-exported in `__all__`, so a caller
 writes `from src.line.client import TextMessage` and never imports linebot.
 """
 
+import asyncio
 from collections.abc import Sequence
 from typing import Any, cast
 
@@ -91,6 +92,41 @@ _parser = WebhookParser(settings.LINE_CHANNEL_SECRET)
 
 _VERIFY_PATH = "/oauth2/v2.1/verify"
 
+# One SDK client and one httpx client per event loop, kept for the life of
+# the process (docs-and-plan#369). Each new client built an SSL context on the
+# event loop (about 90 ms on the test laptop) and opened a new connection to
+# LINE: with 30 farmers chatting the reply p50 was about 5.5 s, and the LIFF
+# sign-ins timed out. Keyed by loop because both clients belong to the loop
+# they were made on, and by class so a test that patches the class gets its
+# own stand-in. close() ends them on shutdown.
+_clients: dict[tuple[asyncio.AbstractEventLoop, object], Any] = {}
+
+
+def _api() -> AsyncApiClient:
+    key = (asyncio.get_running_loop(), AsyncApiClient)
+    if key not in _clients:
+        _clients[key] = AsyncApiClient(_configuration)
+    return cast(AsyncApiClient, _clients[key])
+
+
+def _http() -> httpx.AsyncClient:
+    key = (asyncio.get_running_loop(), httpx.AsyncClient)
+    if key not in _clients:
+        _clients[key] = httpx.AsyncClient()
+    return cast(httpx.AsyncClient, _clients[key])
+
+
+async def close() -> None:
+    """Close the clients made on the running loop (app shutdown). One made
+    from a class since replaced (a test's stand-in) is only forgotten."""
+    loop = asyncio.get_running_loop()
+    for key in [key for key in _clients if key[0] is loop]:
+        made_from, client = key[1], _clients.pop(key)
+        if made_from is httpx.AsyncClient:
+            await client.aclose()
+        elif made_from is AsyncApiClient:
+            await client.close()
+
 
 def _messaging(api: AsyncApiClient) -> AsyncMessagingApi:
     """The SDK's Messaging API pointed at LINE_API_BASE_URL. The SDK ignores
@@ -123,26 +159,26 @@ def parse_events(body: str, signature: str) -> list[Event]:
 
 async def reply(reply_token: str, messages: Sequence[Message]) -> None:
     """Reply within the ~60s reply-token window -- free, not a push."""
-    async with AsyncApiClient(_configuration) as api:
-        await _messaging(api).reply_message(
-            ReplyMessageRequest(replyToken=reply_token, messages=list(messages))
-        )
+    api = _api()
+    await _messaging(api).reply_message(
+        ReplyMessageRequest(replyToken=reply_token, messages=list(messages))
+    )
 
 
 async def push(to: str, messages: Sequence[Message]) -> None:
     """Proactive send outside the reply-token window -- a COSTED send. Never
     use it when a reply token is still valid.
     """
-    async with AsyncApiClient(_configuration) as api:
-        await _messaging(api).push_message(PushMessageRequest(to=to, messages=list(messages)))
+    api = _api()
+    await _messaging(api).push_message(PushMessageRequest(to=to, messages=list(messages)))
 
 
 async def multicast(to: list[str], messages: Sequence[Message]) -> None:
     """One call, many recipients (LINE caps it at 500 per call; chunking is the
     caller's job). Billed differently from looping `push`.
     """
-    async with AsyncApiClient(_configuration) as api:
-        await _messaging(api).multicast(MulticastRequest(to=to, messages=list(messages)))
+    api = _api()
+    await _messaging(api).multicast(MulticastRequest(to=to, messages=list(messages)))
 
 
 # ---- rich menus ------------------------------------------------------------
@@ -164,8 +200,8 @@ async def create_rich_menu(
         chatBarText=chat_bar_text,
         areas=[RichMenuArea(bounds=bounds, action=action) for bounds, action in areas],
     )
-    async with AsyncApiClient(_configuration) as api:
-        response = await _messaging(api).create_rich_menu(request)
+    api = _api()
+    response = await _messaging(api).create_rich_menu(request)
     return str(response.rich_menu_id)
 
 
@@ -173,23 +209,23 @@ async def upload_rich_menu_image(rich_menu_id: str, image_bytes: bytes, content_
     """`content_type` must be image/jpeg or image/png -- LINE's own
     requirement, not this code's.
     """
-    async with AsyncApiClient(_configuration) as api:
-        await AsyncMessagingApiBlob(api).set_rich_menu_image(
-            rich_menu_id, image_bytes, _content_type=content_type
-        )
+    api = _api()
+    await AsyncMessagingApiBlob(api).set_rich_menu_image(
+        rich_menu_id, image_bytes, _content_type=content_type
+    )
 
 
 async def set_default_rich_menu(rich_menu_id: str) -> None:
     """Applies to every farmer who doesn't already have a menu explicitly
     linked via link_rich_menu_to_user.
     """
-    async with AsyncApiClient(_configuration) as api:
-        await _messaging(api).set_default_rich_menu(rich_menu_id)
+    api = _api()
+    await _messaging(api).set_default_rich_menu(rich_menu_id)
 
 
 async def link_rich_menu_to_user(user_id: str, rich_menu_id: str) -> None:
-    async with AsyncApiClient(_configuration) as api:
-        await _messaging(api).link_rich_menu_id_to_user(user_id, rich_menu_id)
+    api = _api()
+    await _messaging(api).link_rich_menu_id_to_user(user_id, rich_menu_id)
 
 
 # ---- LIFF ------------------------------------------------------------------
@@ -203,11 +239,10 @@ async def verify_id_token(id_token: str, channel_id: str) -> dict[str, Any]:
     not verify a session's ID token): a plain REST call to LINE's own OAuth2
     verify endpoint.
     """
-    async with httpx.AsyncClient() as http:
-        response = await http.post(
-            f"{settings.LINE_API_BASE_URL}{_VERIFY_PATH}",
-            data={"id_token": id_token, "client_id": channel_id},
-        )
+    response = await _http().post(
+        f"{settings.LINE_API_BASE_URL}{_VERIFY_PATH}",
+        data={"id_token": id_token, "client_id": channel_id},
+    )
 
     if response.status_code == 400:
         raise InvalidLiffToken

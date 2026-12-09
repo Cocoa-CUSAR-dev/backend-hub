@@ -156,3 +156,63 @@ def test_parse_events_rejects_a_wrong_signature() -> None:
 
     with pytest.raises(InvalidLineSignature):
         client.parse_events(body, "not-the-signature")
+
+
+# ---- one client per event loop (docs-and-plan#369) -------------------------
+
+
+async def test_sends_reuse_one_sdk_client(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A new client per send built an SSL context on the event loop each time
+    and opened a new connection to LINE."""
+    monkeypatch.setattr(client, "_clients", {})
+    messaging_api = MagicMock(reply_message=AsyncMock(), push_message=AsyncMock())
+
+    with (
+        patch("src.line.client.AsyncApiClient", return_value=MagicMock()) as made,
+        patch("src.line.client.AsyncMessagingApi", return_value=messaging_api),
+    ):
+        await client.reply("token", [TextMessage(text="a")])
+        await client.push("U1", [TextMessage(text="b")])
+        await client.reply("token", [TextMessage(text="c")])
+
+    assert made.call_count == 1
+
+
+async def test_id_token_checks_reuse_one_http_client(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(client, "_clients", {})
+    response = MagicMock(status_code=200, json=MagicMock(return_value={"sub": "U1"}))
+    http = MagicMock(post=AsyncMock(return_value=response))
+
+    with patch("src.line.client.httpx.AsyncClient", return_value=http) as made:
+        await client.verify_id_token("t1", "channel")
+        await client.verify_id_token("t2", "channel")
+
+    assert made.call_count == 1
+    assert http.post.await_count == 2
+
+
+async def test_close_ends_the_clients_of_this_loop(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(client, "_clients", {})
+    sdk = MagicMock(spec=["close"], close=AsyncMock())
+    http = MagicMock(spec=["aclose"], aclose=AsyncMock())
+
+    with (
+        patch("src.line.client.AsyncApiClient", return_value=sdk),
+        patch("src.line.client.httpx.AsyncClient", return_value=http),
+    ):
+        client._api()
+        client._http()
+        await client.close()
+
+    sdk.close.assert_awaited_once()
+    http.aclose.assert_awaited_once()
+    assert client._clients == {}
+
+
+async def test_a_real_sdk_client_is_made_once_per_loop(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(client, "_clients", {})
+    try:
+        assert client._api() is client._api()
+        assert client._http() is client._http()
+    finally:
+        await client.close()

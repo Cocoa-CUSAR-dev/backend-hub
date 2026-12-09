@@ -58,6 +58,7 @@ from src.exceptions import register_exception_handlers
 from src.forms.router import router as forms_router
 from src.jobs.router import router as internal_router
 from src.jobs.scheduler import configure_jobs, scheduler
+from src.line import client as line_client
 from src.logging_config import configure_logging
 from src.me.router import router as me_router
 from src.notifications.router import router as notifications_router
@@ -96,6 +97,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     yield
     if not _IS_SERVERLESS:
         scheduler.shutdown()
+    await line_client.close()
 
 
 app = FastAPI(
