@@ -1,5 +1,4 @@
 import asyncio
-import sys
 import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -10,6 +9,9 @@ from pydantic import BaseModel
 from src.exceptions import LLMUnavailable
 from src.llm import client
 from src.llm.client import complete, extract_slots, generate_follow_up
+
+# The real one: tests/conftest.py turns preload off for every other test.
+_preload = client.preload
 
 
 class _FarmSlots(BaseModel):
@@ -117,7 +119,7 @@ async def test_one_attempt_ends_at_its_timeout_and_the_client_does_not_retry() -
 
     fake_litellm = SimpleNamespace(acompletion=never_answers)
     started = time.perf_counter()
-    with patch.dict(sys.modules, {"litellm": fake_litellm}), pytest.raises(TimeoutError):
+    with patch("src.llm.client._litellm", fake_litellm), pytest.raises(TimeoutError):
         await client._acompletion(model="m", messages=[], timeout=0.2)
 
     assert time.perf_counter() - started < 1.0
@@ -167,3 +169,79 @@ async def test_complete_gives_up_when_too_little_time_is_left_to_retry() -> None
         await complete("เกลา", timeout=1.0, retries=5)
 
     assert mock.await_count == 1
+
+
+# ---- the import never runs on the event loop (docs-and-plan#370) -----------
+
+
+async def test_litellm_is_imported_in_a_worker_thread() -> None:
+    import threading
+
+    where: list[str] = []
+    fake = SimpleNamespace(acompletion=AsyncMock(return_value=_mock_completion("{}")))
+
+    def import_module(name: str) -> object:
+        where.append(threading.current_thread().name)
+        return fake
+
+    with (
+        patch("src.llm.client._litellm", None),
+        patch("src.llm.client.importlib.import_module", side_effect=import_module),
+    ):
+        await client._acompletion(model="m", messages=[], timeout=1.0)
+        await client._acompletion(model="m", messages=[], timeout=1.0)
+
+    assert len(where) == 1, "imported once, then reused"
+    assert where[0] != threading.main_thread().name
+
+
+async def test_the_loop_keeps_serving_while_litellm_is_imported() -> None:
+    """A slow import (25-38 s on the laptop) must not stop other requests."""
+    import time as _time
+
+    fake = SimpleNamespace(acompletion=AsyncMock(return_value=_mock_completion("{}")))
+
+    def slow_import(_name: str) -> object:
+        _time.sleep(0.5)  # blocking, like a real import
+        return fake
+
+    finished: list[float] = []
+    started = _time.perf_counter()
+
+    async def other_request() -> None:
+        await asyncio.sleep(0.05)
+        finished.append(_time.perf_counter() - started)
+
+    with (
+        patch("src.llm.client._litellm", None),
+        patch("src.llm.client.importlib.import_module", side_effect=slow_import),
+    ):
+        llm_call = asyncio.create_task(client._acompletion(model="m", messages=[], timeout=1.0))
+        await asyncio.sleep(0)  # the LLM call starts its import first
+        await other_request()
+        await llm_call
+
+    assert finished[0] < 0.3, "the other request waited for the import"
+
+
+def test_preload_starts_the_import_once_and_returns_at_once() -> None:
+    import threading
+
+    started: list[str] = []
+    done = threading.Event()
+
+    def import_module(name: str) -> object:
+        started.append(name)
+        done.set()
+        return SimpleNamespace()
+
+    with (
+        patch("src.llm.client._litellm", None),
+        patch("src.llm.client._preload_started", threading.Event()),
+        patch("src.llm.client.importlib.import_module", side_effect=import_module),
+    ):
+        _preload()
+        _preload()
+        assert done.wait(2)
+
+    assert started == ["litellm"]

@@ -41,6 +41,7 @@ from src.line.service import (
     reply_task_choices,
     reply_text,
 )
+from src.llm import client as llm_client
 from src.sso.client import mint_sso_token
 
 router = APIRouter(prefix="/line", tags=["line"])
@@ -889,6 +890,9 @@ async def webhook(
     FastAPI BackgroundTasks half of ADR 0003's async model.
     """
 
+    # The chat may need the LLM in a moment: start importing litellm now, in
+    # a thread, rather than when the first message reaches it (#370).
+    llm_client.preload()
     for event in events:
         background_tasks.add_task(_handle_event, event)
     return {"status": "ok"}
