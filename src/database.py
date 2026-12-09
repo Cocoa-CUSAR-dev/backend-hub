@@ -42,3 +42,13 @@ async def transaction(session: AsyncSession) -> AsyncIterator[AsyncSession]:
     except BaseException:
         await session.rollback()
         raise
+
+
+@asynccontextmanager
+async def savepoint(session: AsyncSession) -> AsyncIterator[AsyncSession]:
+    """All-or-nothing block inside the caller's transaction, which stays open:
+    nothing is committed, and a failure undoes only this block. For writes
+    that must not end a transaction holding a row lock (docs-and-plan#368).
+    """
+    async with session.begin_nested():
+        yield session

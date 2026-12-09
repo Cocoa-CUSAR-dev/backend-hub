@@ -25,7 +25,6 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import set_committed_value
 
-from src.database import async_session_maker
 from src.db.models import Conversation, ConversationAnswer, ConversationStatus
 from src.exceptions import AnswerInFlight
 
@@ -145,29 +144,24 @@ async def pause_all_active(session: AsyncSession) -> int:
     return cast(CursorResult[Any], raw_result).rowcount
 
 
-async def record_submitted(row: ConversationAnswer, submitted: list[str]) -> None:
-    """Durably records which choices already reached Go, in its own short
-    transaction rather than the caller's.
+async def record_submitted(
+    row: ConversationAnswer, submitted: list[str], *, session: AsyncSession
+) -> None:
+    """Records which choices are already saved, in the caller's transaction:
+    the same transaction as the rows themselves, so the two are committed or
+    lost together (docs-and-plan#368). It used to commit through a session of
+    its own, which took another pool connection while confirm_conversation
+    held its first.
 
-    confirm_conversation holds a FOR UPDATE lock on the conversation for its
-    whole fan-out, and a COMMIT on that session would release it, letting a
-    second confirm send the remaining rows again. This is a different table
-    from the locked row, so it never waits on it.
-
-    The in-memory copy is updated with set_committed_value, which does NOT
-    mark the row dirty. If the calling session flushed its own UPDATE of this
-    row, its transaction would hold the row lock while this one waited on it:
-    a deadlock Postgres cannot detect, since both connections belong to the
-    same request.
+    Written with an UPDATE and set_committed_value rather than by assigning
+    row.answer, so the ORM does not write the row a second time on flush.
     """
     answer = {**row.answer, "submitted": submitted}
-    async with async_session_maker() as side_session:
-        await side_session.execute(
-            update(ConversationAnswer)
-            .where(ConversationAnswer.conversation_answer_id == row.conversation_answer_id)
-            .values(answer=answer)
-        )
-        await side_session.commit()
+    await session.execute(
+        update(ConversationAnswer)
+        .where(ConversationAnswer.conversation_answer_id == row.conversation_answer_id)
+        .values(answer=answer)
+    )
     set_committed_value(row, "answer", answer)
 
 

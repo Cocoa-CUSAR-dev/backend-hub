@@ -22,14 +22,14 @@ from src.forms.schemas import FormDetail
 
 @pytest.fixture(autouse=True)
 def _record_submitted_in_memory():  # noqa: ANN202
-    """db.chat.record_submitted writes through its own real session (so the
-    confirm lock is never released mid-fan-out -- see its docstring). These
-    unit tests have no database, so they get an in-memory stand-in that
-    records the same thing on the row; the real write is covered by
-    tests/integration/test_multi_choice_review_fixes.py.
+    """db.chat.record_submitted writes in the caller's transaction. These unit
+    tests have no database, so they get an in-memory stand-in that records the
+    same thing on the row; the real write is covered by
+    tests/integration/test_multi_choice_review_fixes.py and
+    test_confirm_one_connection.py.
     """
 
-    async def record(row: ConversationAnswer, submitted: list[str]) -> None:
+    async def record(row: ConversationAnswer, submitted: list[str], **_: object) -> None:
         row.answer = {**row.answer, "submitted": submitted}
 
     with patch("src.db.chat.record_submitted", new=record):
@@ -257,13 +257,13 @@ class TestFanOut:
 
         But never by committing the caller's session -- that releases
         confirm_conversation's lock mid-fan-out and lets a second ยืนยัน send
-        the remaining plots again (review on #76). Each record goes through
-        db.chat.record_submitted's own session instead.
+        the remaining plots again (review on #76). Each record is written in
+        the caller's transaction, and confirm_conversation commits it.
         """
         session = MagicMock(commit=AsyncMock())
         recorded: list[list[str]] = []
 
-        async def record(row: ConversationAnswer, submitted: list[str]) -> None:
+        async def record(row: ConversationAnswer, submitted: list[str], **_: object) -> None:
             recorded.append(list(submitted))
             row.answer = {**row.answer, "submitted": submitted}
 

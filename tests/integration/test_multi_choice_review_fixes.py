@@ -96,7 +96,7 @@ class TestDoubleConfirmNeverDuplicates:
         fixture = await _seed(db_session)
         conversation_id = await _park_at_confirmation(db_session, fixture)
 
-        async def slow_submit(_submission: Any) -> None:
+        async def slow_submit(_submission: Any, **_: Any) -> None:
             await asyncio.sleep(0.2)
 
         submit_task = AsyncMock(side_effect=slow_submit)
