@@ -30,3 +30,11 @@ async def client() -> AsyncGenerator[AsyncClient, None]:
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as ac:
         yield ac
+
+
+@pytest.fixture(autouse=True)
+def _no_litellm_preload(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The LINE webhook starts importing litellm in a thread (llm.client.preload,
+    docs-and-plan#370). Tests mock the LLM, so the real import would only cost
+    time and fill the log with its warnings; tests/llm covers preload itself."""
+    monkeypatch.setattr("src.llm.client.preload", lambda: None)
