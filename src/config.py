@@ -101,7 +101,9 @@ class Settings(BaseSettings):
     # the same as an unavailable one (LLMUnavailable) rather than waited on.
     LLM_TIMEOUT_SECONDS: float = 6.0
     # The daily diary's polish is pushed to LINE after the farmer's reply, so it
-    # may take longer; past this (with two retries) the plain template is used.
+    # may take longer; past this, retries included, the plain template is used.
+    # It runs in the webhook's background task, inside the same function call
+    # on Vercel (docs-and-plan#373).
     DIARY_LLM_TIMEOUT_SECONDS: float = 20.0
     # US2-11 kill switch: False makes intent.classify return UNKNOWN without
     # calling the provider, reverting free text to the fixed hint message.

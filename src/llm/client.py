@@ -12,8 +12,15 @@ litellm is imported on the first call, not with this module: importing it
 (with openai, aiohttp and huggingface_hub behind it) takes ~7 s, and every
 route paid that on a cold start although only the chatbot uses the LLM
 (docs-and-plan#326).
+
+Every call is one attempt bounded by its `timeout`, whatever the client
+underneath does (docs-and-plan#373). The OpenAI client retries twice on its
+own, so a model that never answered kept a farmer waiting 3 x 6 s for a
+reply, and the diary 3 x 20 s. complete() makes its own retries, inside its
+total time.
 """
 
+import asyncio
 from typing import Any, cast
 
 from pydantic import BaseModel
@@ -22,11 +29,13 @@ from src.config import settings
 from src.exceptions import LLMUnavailable
 
 
-async def _acompletion(**kwargs: Any) -> Any:
-    """litellm.acompletion, importing litellm the first time it's needed."""
+async def _acompletion(*, timeout: float, **kwargs: Any) -> Any:
+    """One litellm.acompletion attempt, over after `timeout` seconds at most.
+    Imports litellm the first time it's needed."""
     import litellm  # noqa: PLC0415 -- deliberately lazy, see the module docstring
 
-    return await litellm.acompletion(**kwargs)
+    async with asyncio.timeout(timeout):
+        return await litellm.acompletion(timeout=timeout, max_retries=0, num_retries=0, **kwargs)
 
 
 async def extract_slots[SchemaT: BaseModel](
@@ -77,6 +86,7 @@ async def generate_follow_up(missing_field: str, context: str) -> str:
             model=settings.LLM_MODEL,
             api_key=settings.LLM_API_KEY,
             messages=[{"role": "user", "content": prompt}],
+            timeout=settings.LLM_TIMEOUT_SECONDS,
         )
     except Exception as exc:  # noqa: BLE001
         raise LLMUnavailable from exc
@@ -86,21 +96,36 @@ async def generate_follow_up(missing_field: str, context: str) -> str:
     return cast(str, response.choices[0].message.content)
 
 
+# complete() gives up on a retry with less time than this left, and pauses
+# between attempts (a busy model usually answers a few seconds later).
+_SHORTEST_ATTEMPT_SECONDS = 2.0
+_RETRY_PAUSE_SECONDS = 1.0
+
+
 async def complete(prompt: str, *, timeout: float, retries: int = 0) -> str:
-    """The model's plain-text answer to one prompt, stripped. `retries` are
-    extra attempts on a provider error (a busy model usually answers a few
-    seconds later). Raises LLMUnavailable on failure, timeout or an empty
+    """The model's plain-text answer to one prompt, stripped, within `timeout`
+    seconds IN ALL. `retries` are extra attempts after a provider error, each
+    given the time left; a model that does not answer uses the whole time in
+    its first attempt. Raises LLMUnavailable on failure, timeout or an empty
     answer."""
-    try:
-        response = await _acompletion(
-            model=settings.LLM_MODEL,
-            api_key=settings.LLM_API_KEY,
-            messages=[{"role": "user", "content": prompt}],
-            timeout=timeout,
-            num_retries=retries,
-        )
-    except Exception as exc:  # noqa: BLE001 -- provider errors are intentionally broad here
-        raise LLMUnavailable from exc
+    loop = asyncio.get_running_loop()
+    end = loop.time() + timeout
+    attempt = 0
+    while True:
+        try:
+            response = await _acompletion(
+                model=settings.LLM_MODEL,
+                api_key=settings.LLM_API_KEY,
+                messages=[{"role": "user", "content": prompt}],
+                timeout=end - loop.time(),
+            )
+            break
+        except Exception as exc:  # noqa: BLE001 -- provider errors are intentionally broad here
+            attempt += 1
+            too_late = end - loop.time() < _SHORTEST_ATTEMPT_SECONDS + _RETRY_PAUSE_SECONDS
+            if attempt > retries or too_late:
+                raise LLMUnavailable from exc
+            await asyncio.sleep(_RETRY_PAUSE_SECONDS)
     text = cast(str | None, response.choices[0].message.content)
     if not text or not text.strip():
         raise LLMUnavailable("the model answered with no text")
