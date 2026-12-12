@@ -4,7 +4,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, BackgroundTasks, Depends
 
-from src import db
+from src import clock, db
 from src.auth.service import load_actor
 from src.chat import intent, reuse, service, text_parsing
 from src.chat.constants import PAUSE_LABEL, ActiveSubstate
@@ -346,6 +346,33 @@ async def _handle_confirmation_step_text(
     )
 
 
+async def _first_delivery(event: Event) -> bool:
+    """False when this event was already handled (docs-and-plan#371).
+
+    LINE redelivers an event it got no timely answer for, with the same
+    webhookEventId, possibly to another instance. Handled again, a text
+    answer was taken as the answer to the NEXT question. The id is recorded
+    before the event is handled, so a redelivery of an event that failed
+    halfway is skipped too: one lost message is better than one answer saved
+    for the wrong question, and the farmer sees no reply and sends it again.
+    """
+    webhook_event_id = getattr(event, "webhook_event_id", None)
+    if not webhook_event_id:
+        return True
+    try:
+        async with async_session_maker() as session:
+            first = await db.chat.claim_webhook_event(
+                session, webhook_event_id, clock.utc_now_naive()
+            )
+            await session.commit()
+    except Exception:
+        # A safety net, not a gate: without the record (database V40 not
+        # applied yet, a database hiccup) the event is still handled.
+        logger.exception("could not record LINE webhook event; handling it anyway")
+        return True
+    return first
+
+
 async def _handle_event(event: Event) -> None:
     """Dispatches one parsed webhook event by type.
 
@@ -354,6 +381,9 @@ async def _handle_event(event: Event) -> None:
     routing each event type to the right place, not deciding what a farmer's
     answer means.
     """
+    if not await _first_delivery(event):
+        logger.info("skipped a redelivered LINE event")
+        return
     if isinstance(event, MessageEvent):
         await _handle_message(event)
     elif isinstance(event, FollowEvent):
