@@ -24,3 +24,5 @@
 - 2026-12-05 20:35 UTC, chat: 30 users, 171 s, backend-hub-git-feat-line-loadtest-env-cocoa-cusar-dev.vercel.app, 0 errors: [2026-12-05T203519Z-chat.md](2026-12-05T203519Z-chat.md)
 - 2026-12-05 20:36 UTC, liff: 1 users, 10 s, backend-hub-git-feat-line-loadtest-env-cocoa-cusar-dev.vercel.app, 0 errors: [2026-12-05T203610Z-liff.md](2026-12-05T203610Z-liff.md)
 - 2026-12-05 20:39 UTC, liff: 20 users, 30 s, backend-hub-git-feat-line-loadtest-env-cocoa-cusar-dev.vercel.app, 1 errors: [2026-12-05T203957Z-liff.md](2026-12-05T203957Z-liff.md)
+- 2026-12-09 11:43 UTC, burst: 100 users, 163 s, 127.0.0.1 (local, before the docs-and-plan#368 fix), 140 errors: [2026-12-09T114336Z-burst.md](2026-12-09T114336Z-burst.md)
+- 2026-12-09 11:46 UTC, burst: 100 users, 135 s, 127.0.0.1 (local, after the docs-and-plan#368 fix), 61 errors: [2026-12-09T114610Z-burst.md](2026-12-09T114610Z-burst.md)
