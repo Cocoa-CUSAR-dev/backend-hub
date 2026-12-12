@@ -30,3 +30,13 @@ async def client() -> AsyncGenerator[AsyncClient, None]:
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as ac:
         yield ac
+
+
+@pytest.fixture(scope="session", autouse=True)
+async def _close_line_clients() -> AsyncGenerator[None, None]:
+    """The app closes its kept LINE clients on shutdown (docs-and-plan#369);
+    tests never shut the app down, so this does it at the end of the run."""
+    yield
+    from src.line import client as line_client  # noqa: PLC0415 -- after the env vars
+
+    await line_client.close()
