@@ -36,7 +36,7 @@ from src.exceptions import (
 from src.forms.detail import load_form
 from src.forms.schemas import FormOut
 from src.forms.validation import answer_errors, checked_fields
-from src.tasks import dissect
+from src.tasks import dissect, photos
 from src.tasks.schemas import AnswerSavedOut
 
 SUBMITTED = "ส่งงานเรียบร้อยแล้ว"
@@ -90,15 +90,25 @@ async def _farm_errors(
 
 
 async def _check(
-    session: Session, form: FormOut, answer: dict[str, Any], farmer_id: UUID | None = None
+    session: Session,
+    form: FormOut,
+    answer: dict[str, Any],
+    farmer_id: UUID | None = None,
+    *,
+    user_id: UUID,
+    task_id: UUID,
 ) -> None:
     """Every field problem at once: the form's own checks, whether each
-    dependent choice belongs to its parent (a plot of the chosen farm), and,
-    for a farmer (`farmer_id`), whether the chosen farm is one of theirs."""
+    dependent choice belongs to its parent (a plot of the chosen farm), for
+    a farmer (`farmer_id`) whether the chosen farm is one of theirs, and
+    whether each photo is one this person uploaded for this task."""
     errors = answer_errors(form, answer)
     for field, message in (await dissect.dependency_errors(session, answer)).items():
         errors.setdefault(field, message)
     for field, message in (await _farm_errors(session, farmer_id, answer)).items():
+        errors.setdefault(field, message)
+    photo_problems = await photos.photo_errors(session, form, answer, user_id, task_id)
+    for field, message in photo_problems.items():
         errors.setdefault(field, message)
     if errors:
         raise Invalid("ข้อมูลไม่ผ่านการตรวจสอบ", fields=errors)
@@ -144,7 +154,9 @@ async def submit(
     form_id, handler, form = await _form_for(session, user_id, task_id)
     await _open_yet(session, task_id)
     await dissect.handler_table(session, handler)  # 501 before anything is written
-    await _check(session, form, answer, _farm_owner(actor, user_id))
+    await _check(
+        session, form, answer, _farm_owner(actor, user_id), user_id=user_id, task_id=task_id
+    )
     # Go stored the task id inside the answer too; readers of old rows rely on it.
     stored = {**answer, "task_id": str(task_id)}
     response_id = uuid4()
@@ -184,7 +196,9 @@ async def edit(
     _, _, form = await _form_for(session, user_id, task_id)
     # Same farm rule as submit, so an edit can't move an answer onto a farm
     # the caller could not have submitted it about.
-    await _check(session, form, answer, _farm_owner(actor, user_id))
+    await _check(
+        session, form, answer, _farm_owner(actor, user_id), user_id=user_id, task_id=task_id
+    )
     target = response_id or await db.tasks.latest_response_id(session, user_id, task_id)
     if target is None:
         raise NotFound(_NO_RESPONSE)

@@ -349,6 +349,18 @@ class AnswerOut(_CamelOut):
     full_name: str
     answer: str
     answer_label: str | None = None
+    # A photo question's answer: a short-lived link to the photo.
+    image_url: str | None = None
+
+    @model_serializer(mode="wrap")
+    def _omit_missing_image(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        # Only photo answers carry the key, so every other payload stays as
+        # Kotlin wrote it (tests/contract).
+        data: dict[str, Any] = handler(self)
+        if self.image_url is None:
+            data.pop("imageUrl", None)
+            data.pop("image_url", None)
+        return data
 
 
 class QuestionAnswersOut(_CamelOut):
@@ -372,6 +384,18 @@ class ReviewFieldOut(_CamelOut):
     source: str | None
     editable: bool
     value_label: str | None = None
+    # A photo question's answer: a short-lived link to the photo.
+    image_url: str | None = None
+
+    @model_serializer(mode="wrap")
+    def _omit_missing_image(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        # Only photo answers carry the key, so every other payload stays as
+        # Kotlin wrote it (tests/contract).
+        data: dict[str, Any] = handler(self)
+        if self.image_url is None:
+            data.pop("imageUrl", None)
+            data.pop("image_url", None)
+        return data
 
 
 class SubmissionOut(_CamelOut):

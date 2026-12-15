@@ -21,6 +21,7 @@ Answer keys with no matching question are ignored, as in Go.
 import math
 from datetime import date, datetime
 from typing import Any
+from uuid import UUID
 
 from src import clock
 from src.forms.schemas import FormOut, QuestionOut
@@ -120,6 +121,17 @@ def _points(value: Any) -> list[tuple[float, float]] | None:
     return points
 
 
+def _is_uuid(value: Any) -> bool:
+    """An IMAGE answer holds the storage.file id the upload returned."""
+    if not isinstance(value, str):
+        return False
+    try:
+        UUID(value.strip())
+    except ValueError:
+        return False
+    return True
+
+
 def choice_key(value: Any) -> str:
     """How Go's %v printed an id: 5.0 -> "5", True -> "true", "A" -> "A"."""
     if isinstance(value, bool):
@@ -147,6 +159,8 @@ def _type_error(question: QuestionOut, value: Any) -> str | None:
             return "ตัวเลือกไม่ถูกต้อง"
     if kind == "GEODATA" and _points(value) is None:
         return "ข้อมูลพิกัดไม่ถูกต้อง"
+    if kind == "IMAGE" and not _is_uuid(value):
+        return "รูปไม่ถูกต้อง กรุณาเลือกรูปใหม่"
     if kind in ("VARCHAR", "") and not isinstance(value, str):
         return "ต้องเป็นข้อความ"
     return None

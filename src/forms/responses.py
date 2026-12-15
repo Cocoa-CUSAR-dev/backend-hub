@@ -34,6 +34,7 @@ from src.forms.schemas import (
     ReviewFieldOut,
     SubmissionOut,
 )
+from src.tasks import photos
 
 DEFAULT_PAGE_SIZE = 50
 MAX_PAGE_SIZE = 500
@@ -140,6 +141,7 @@ async def answers_by_question(
     for q in questions:
         labels[q.field_name] = q.label or q.field_name or ""
     choices = await _labels(session, questions, responses)
+    photo_links = await _photo_links(session, questions, responses)
     return [
         QuestionAnswersOut(
             question_title=label,
@@ -148,6 +150,7 @@ async def answers_by_question(
                     full_name=names.get(r.user_id, ""),
                     answer=coercion.as_text(r.answer[field]),
                     answer_label=_label_of(choices, field, r.answer[field]),
+                    image_url=_link_of(photo_links, r.answer[field]),
                 )
                 for r in responses
                 if field is not None
@@ -203,8 +206,31 @@ async def _sources(
     }
 
 
+async def _photo_links(
+    session: Session, questions: list[FormQuestion], responses: list[TaskResponse]
+) -> dict[str, str]:
+    """Stored value -> signed link, for every photo answer in `responses`."""
+    fields = {q.field_name for q in questions if (q.input_type or "").upper() == photos.IMAGE}
+    values = [
+        r.answer[field]
+        for r in responses
+        if isinstance(r.answer, dict)
+        for field in fields
+        if field and r.answer.get(field) is not None
+    ]
+    return await photos.links(session, values)
+
+
+def _link_of(links: dict[str, str], stored: Any) -> str | None:
+    return links.get(stored) if isinstance(stored, str) else None
+
+
 def _field(
-    question: FormQuestion, stored: Any, source: str | None, labels: Labels
+    question: FormQuestion,
+    stored: Any,
+    source: str | None,
+    labels: Labels,
+    links: dict[str, str] | None = None,
 ) -> ReviewFieldOut:
     return ReviewFieldOut(
         field_name=question.field_name or "",
@@ -215,6 +241,7 @@ def _field(
         # A multi-choice answer (a list) can't be corrected yet: one pick only.
         editable=coercion.is_editable(question.input_type) and not isinstance(stored, list),
         value_label=_label_of(labels, question.field_name, stored),
+        image_url=_link_of(links or {}, stored),
     )
 
 
@@ -245,6 +272,7 @@ async def review(
     sources = await _sources(session, form.task_id, responses, all_questions)
     names = await _names(session, list({r.user_id for r in responses}))
     choices = await _labels(session, questions, responses)
+    photo_links = await _photo_links(session, questions, responses)
     return [
         SubmissionOut(
             response_id=r.response_id,
@@ -256,6 +284,7 @@ async def review(
                     r.answer.get(q.field_name) if isinstance(r.answer, dict) else None,
                     sources.get(r.response_id, {}).get(q.field_name or ""),
                     choices,
+                    photo_links,
                 )
                 for q in questions
             ],

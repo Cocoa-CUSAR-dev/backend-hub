@@ -128,6 +128,13 @@ def test_geodata_is_a_list_of_lat_lng_points() -> None:
     assert answer_errors(f, {"plot_boundary": []}) == {"plot_boundary": REQUIRED}
 
 
+def test_image_answer_is_the_uploaded_file_id() -> None:
+    f = form(q("upload", "IMAGE"))
+    assert answer_errors(f, {"upload": "1f0e2b8a-6a5e-4c55-9d4c-0a8f2f7f3b11"}) == {}
+    for bad in ("leaf.jpg", 12, ["1f0e2b8a-6a5e-4c55-9d4c-0a8f2f7f3b11"]):
+        assert answer_errors(f, {"upload": bad}) == {"upload": "รูปไม่ถูกต้อง กรุณาเลือกรูปใหม่"}
+
+
 def test_inactive_questions_and_sections_are_skipped() -> None:
     hidden = form(q("hidden", "VARCHAR", is_active=False))
     hidden_section = form(q("in_hidden_section", "VARCHAR"), section_active=False)
