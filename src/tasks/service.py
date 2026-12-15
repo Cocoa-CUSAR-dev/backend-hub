@@ -24,6 +24,8 @@ from src.db.forms import TaskForm
 from src.db.tasks import TaskRow
 from src.exceptions import Forbidden, NotFound
 from src.forms.detail import load_form
+from src.forms.schemas import FormOut
+from src.line import plot_picker
 from src.tasks.schemas import ResponseOut, TaskFormOut, TaskOut
 
 DEFAULT_PAGE_SIZE = 50
@@ -133,7 +135,38 @@ async def get_form(session: Session, actor: Actor, task_id: UUID) -> TaskFormOut
     form = await load_form(session, task_form.form_id)
     if form is None:
         raise NotFound("No form for this task")
+    if not actor.can("read:form:all"):
+        form = await _scope_to_farmer(session, _caller(actor), form)
     return TaskFormOut(form=form, version=task_form.version)
+
+
+async def _scope_to_farmer(session: Session, user_id: UUID, form: FormOut) -> FormOut:
+    """`form` with its farm and plot questions offering only this farmer's
+    own farms and plots (docs-and-plan#392).
+
+    load_form fills those choices from the global ref lists -- every farm and
+    plot in the system -- so the app showed farmers each other's farms. LINE
+    already narrowed them (US2-13); this applies the same rule, through the
+    same plot_picker.farmer_owned_ids, to the app's task form, so the two
+    can't disagree. Researchers (read:form:all) keep the full lists.
+    """
+    sections = []
+    changed = False
+    for section in form.sections:
+        questions = []
+        for question in section.questions:
+            if question.choices and question.field_name:
+                owned = await plot_picker.farmer_owned_ids(session, user_id, question.field_name)
+                if owned is not None:
+                    kept = [choice for choice in question.choices if choice.id in owned]
+                    if len(kept) != len(question.choices):
+                        question = question.model_copy(update={"choices": kept})
+                        changed = True
+            questions.append(question)
+        sections.append(section.model_copy(update={"questions": questions}))
+    if not changed:
+        return form
+    return form.model_copy(update={"sections": sections})
 
 
 async def my_responses(session: Session, actor: Actor, task_id: UUID) -> list[ResponseOut]:
