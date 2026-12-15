@@ -22,6 +22,7 @@ from src.database import Session, async_session_maker, transaction
 from src.exceptions import InvalidResetCode
 from src.line import service as line_service
 from src.mailer import client as mailer
+from src.system_log import events
 
 logger = logging.getLogger(__name__)
 
@@ -94,6 +95,12 @@ async def request_code(session: Session, login: str) -> Delivery | None:
             now,
         )
     line_ids = await db.auth.line_user_ids_for(session, [user.user_id])
+    events.record(
+        "password_reset_requested",
+        category="auth",
+        user_id=user.user_id,
+        props={"via": "line" if line_ids.get(user.user_id) else "email"},
+    )
     return Delivery(code=code, line_user_id=line_ids.get(user.user_id), email=user.email)
 
 
@@ -162,7 +169,11 @@ async def confirm(session: Session, login: str, code: str, new_password: str) ->
                     await db.auth.count_reset_attempt(session, row.password_reset_code_id)
     # Raised after the transaction closed, so a wrong try is still counted.
     if not accepted:
+        events.record("password_reset_failed", category="auth", severity="warn")
         raise InvalidResetCode()
+    events.record(
+        "password_reset_completed", category="auth", user_id=user.user_id if user else None
+    )
 
 
 async def answer_request(login: str) -> None:

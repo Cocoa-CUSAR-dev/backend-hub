@@ -30,6 +30,7 @@ from src.agriculture.schemas import (
 from src.database import Session, transaction
 from src.exceptions import Forbidden, Invalid, NotFound, Unavailable
 from src.r2 import client as r2
+from src.system_log import events
 
 logger = logging.getLogger(__name__)
 
@@ -255,6 +256,13 @@ async def upload_farm_image(
             uploaded_by=user_id,
             created_at=clock.utc_now_naive(),
         )
+    events.record(
+        "farm_image_uploaded",
+        category="farm",
+        user_id=user_id,
+        roles=actor.roles,
+        props={"bytes": len(data), "type": extension},
+    )
     try:
         image_url: str | None = await r2.presigned_get(key, IMAGE_URL_SECONDS)
     except Exception:

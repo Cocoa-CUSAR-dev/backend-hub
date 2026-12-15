@@ -72,6 +72,7 @@ There is one file per database schema. Each file's docstring lists exactly what 
 | `ref.py` | `ref.*` (every `*_constant` table, through one generic getter) |
 | `chat.py` | `chat.conversation`, `conversation_answer` |
 | `notify.py` | `notify.reminder_schedule`, `reminder_recipient`, `reminder_log` |
+| `system.py` | `system.config`, `app_log`, `event_log`, and the views `user_test_group`, `live_now`, `flow_run`, `flow_step` |
 | `reports.py` | none; only read-only joins for analytics and the Excel export |
 
 The DB schema decides the file, not the API group. Hubs live in `processing.*`, so their queries go in `db/processing.py`, even though the API path is `/api/v1/collection/hubs`.
@@ -149,6 +150,9 @@ Several writes that must succeed together go inside `async with transaction(sess
   | `read:report:all` | dashboards, Excel export | admin, researcher | baseline |
   | `create:farm:own` / `read:farm:own` / `update:farm:own` | my farms, plots, farm photo | farmer | V33 |
   | `read:farm:all` | every farm and plot | researcher | V33 |
+  | `read:event_log:all` | system log: live and analysis views | admin, researcher | V41 |
+  | `read:app_log:all` | system log: warnings and errors | admin | V41 |
+  | `update:system_config:all` | switch tracked flows on and off, other system-log settings | admin | V41 |
 
   No permission key is needed for things about your own account that a brand-new account (no roles yet) must be able to do: `GET /me`, adding a self-service role, changing your password.
 - **One login.** `POST /api/v1/auth/login` returns tokens in the body **and** sets the cookie. There is no separate mobile login and web login.

@@ -36,6 +36,7 @@ from src.exceptions import (
 from src.forms.detail import load_form
 from src.forms.schemas import FormOut
 from src.forms.validation import answer_errors, checked_fields
+from src.system_log import events
 from src.tasks import dissect
 from src.tasks.schemas import AnswerSavedOut
 
@@ -163,6 +164,7 @@ async def submit(
             await dissect.dissect(session, handler, stored, checked_fields(form))
     except AnswerRejectedByDatabase as error:
         raise _labelled(error, form) from error
+    _completed(actor, user_id, form_id, "submit")
     return AnswerSavedOut(message=SUBMITTED, response_id=response_id)
 
 
@@ -181,7 +183,7 @@ async def edit(
     """
     require(actor, "update:response:own")
     user_id = _caller(actor)
-    _, _, form = await _form_for(session, user_id, task_id)
+    form_id, _, form = await _form_for(session, user_id, task_id)
     # Same farm rule as submit, so an edit can't move an answer onto a farm
     # the caller could not have submitted it about.
     await _check(session, form, answer, _farm_owner(actor, user_id))
@@ -199,4 +201,18 @@ async def edit(
         )
         if not updated:
             raise NotFound(_NO_RESPONSE)
+    _completed(actor, user_id, form_id, "edit")
     return AnswerSavedOut(message=EDITED, response_id=target)
+
+
+def _completed(actor: Actor, user_id: UUID, form_id: UUID, mode: str) -> None:
+    """End of the fill_form attempt the app (X-Flow-Id) or the chat
+    (events.flow_scope) is in. App, web and LINE all save through here."""
+    events.complete_flow(
+        "fill_form",
+        user_id=user_id,
+        roles=actor.roles,
+        form_id=form_id,
+        channel="line" if actor.channel in ("line", "liff") else None,
+        props={"mode": mode},
+    )

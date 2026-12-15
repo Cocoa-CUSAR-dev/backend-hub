@@ -56,9 +56,6 @@ class Settings(BaseSettings):
     REFRESH_TOKEN_TTL_DAYS: int = 90
     # One-time token in the LINE diary card's "open the web app" link.
     SSO_TOKEN_TTL_SECONDS: int = 900
-    # Researchers sign themselves up with this code (given out by the team).
-    # Empty disables researcher self sign-up.
-    RESEARCHER_SIGNUP_CODE: str = ""
 
     # ---- service key --------------------------------------------------
     # First-party callers present this as the X-Service-Key header on
@@ -83,6 +80,13 @@ class Settings(BaseSettings):
     # the mobile app's own LIFF link page if it lives on another channel.
     # JSON list in .env: LINE_LOGIN_CHANNEL_IDS=["1234567890"]
     LINE_LOGIN_CHANNEL_IDS: list[str] = []
+    # The farmer app's link page, sent by the bot to anyone not linked yet so
+    # they can sign up or link by themselves. Either its LIFF URL
+    # (https://liff.line.me/<id>), or the page itself
+    # (https://<farmer app>/liff-link) when there is no LIFF app: the bot then
+    # adds a short-lived token saying whose LINE it is.
+    # Empty: they are told to contact the team.
+    LINE_LINK_URL: str = ""
     # US2-6 (docs-and-plan#133): base URL for the diary card's "view full
     # history" button; src/sso/client.py mints the one-time #token=.
     WEB_APP_URL: str = ""

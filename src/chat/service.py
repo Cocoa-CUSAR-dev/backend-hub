@@ -46,6 +46,7 @@ from src.db.models import Conversation, ConversationAnswer
 from src.exceptions import AnswerInFlight, ConversationNotFound, HandlerNotSupported
 from src.forms.schemas import FormDetail
 from src.line import parent_picker, plot_picker
+from src.system_log import events
 from src.tasks.schemas import TaskSubmission
 
 logger = logging.getLogger(__name__)
@@ -488,6 +489,34 @@ def _advance_to(conversation: Conversation, question_id: UUID | None) -> None:
     conversation.current_page = 0
 
 
+def _log(
+    conversation: Conversation,
+    event: str,
+    *,
+    step: str | None = None,
+    severity: str = "info",
+    props: dict[str, Any] | None = None,
+) -> None:
+    """A fill_form event for this chat. The conversation id is the attempt
+    id, as X-Flow-Id is in the apps (tracking-plan.md §3)."""
+    events.record(
+        event,
+        category="flow",
+        user_id=conversation.user_id,
+        flow="fill_form",
+        flow_id=conversation.conversation_id,
+        step=step,
+        form_id=conversation.task_form_id,
+        channel="line",
+        severity=severity,
+        props=props,
+    )
+
+
+def _step(question: Question) -> str:
+    return f"question:{question.field_name}"
+
+
 def _question_text(question: Question, indicator: str = "") -> str:
     """The question as the farmer reads it. Shared by every path that asks a
     question -- first ask, re-ask after an error, edit, and resume -- so a
@@ -760,6 +789,7 @@ async def _ask_question(
     question = await _scope_question(
         session, conversation=conversation, question=question, form=form
     )
+    _log(conversation, "step_entered", step=_step(question))
     options = await multi_choice_options_for(
         session, conversation=conversation, question=question, form=form
     )
@@ -1122,6 +1152,7 @@ async def start_conversation(
         session.add(conversation)
         await session.commit()
         await session.refresh(conversation)
+        _log(conversation, "flow_started")
         return ConversationReply(
             conversation_id=conversation.conversation_id,
             substate=ActiveSubstate.GUIDED_ASKING_FIXED_QUESTION,
@@ -1142,6 +1173,7 @@ async def start_conversation(
     session.add(conversation)
     await session.commit()
     await session.refresh(conversation)
+    _log(conversation, "flow_started")
 
     if first_question is None:
         # No mandatory questions on this form -- nothing to ask, straight to
@@ -1189,6 +1221,7 @@ async def start_conversation_with_autofill(
     session.add(conversation)
     await session.commit()
     await session.refresh(conversation)
+    _log(conversation, "flow_started")
 
     questions = questions_from_form(form)
     answer_rows = reuse.build_answer_rows(conversation.conversation_id, sanitized_answer, questions)
@@ -1588,6 +1621,13 @@ async def handle_answer(
 
         error = validate_answer(rule, text_for_validation)
         if error is not None:
+            _log(
+                conversation,
+                "validation_failed",
+                step=_step(current_question),
+                severity="warn",
+                props={"rule": (rule or {}).get("type"), "length": len(text_for_validation or "")},
+            )
             return _reply_for_question(
                 conversation_id, current_question, page=conversation.current_page, error=error
             )
@@ -1831,7 +1871,8 @@ async def _submit_per_choice(
                     user_id=str(conversation.user_id),
                     task_id=str(conversation.task_id),
                     answer={**base_payload, field_name: choice_id},
-                )
+                ),
+                flow_id=conversation.conversation_id,
             )
         except HandlerNotSupported:
             # Permanent and identical for every row -- let
@@ -1989,7 +2030,8 @@ async def confirm_conversation(
                     user_id=str(conversation.user_id),
                     task_id=str(conversation.task_id),
                     answer=answer_payload,
-                )
+                ),
+                flow_id=conversation.conversation_id,
             )
     except HandlerNotSupported:
         # A permanent failure, not a transient one -- Go is correctly saying
@@ -2167,6 +2209,7 @@ async def start_next_submission(
         )
     await session.commit()
     await session.refresh(conversation)
+    _log(conversation, "flow_started")
 
     if first_question is None:
         return ConversationReply(
@@ -2195,6 +2238,7 @@ async def cancel_conversation(session: Session, *, conversation_id: UUID) -> Con
     conversation.status = ConversationStatus.CANCELLED
     _advance_to(conversation, None)
     await session.commit()
+    _log(conversation, "flow_abandoned", props={"reason": "cancelled"})
 
     return ConversationReply(
         conversation_id=conversation_id,

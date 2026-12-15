@@ -37,6 +37,7 @@ from src.forms.schemas import (
     SectionUpdateIn,
 )
 from src.reminders import service as reminders
+from src.system_log import events
 
 logger = logging.getLogger(__name__)
 
@@ -218,6 +219,13 @@ async def create_form(session: Session, actor: Actor, body: FormCreateIn) -> For
 
     created = await load_form(session, form_id)
     assert created is not None
+    events.complete_flow(
+        "create_form",
+        user_id=me,
+        roles=actor.roles,
+        form_id=form_id,
+        props={"questions": sum(len(s.questions) for s in body.sections)},
+    )
     return created
 
 
