@@ -6,6 +6,7 @@ LINE and the mail server are replaced by an outbox the tests read the code from.
 import asyncio
 import logging
 import re
+import time
 import uuid
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
@@ -150,8 +151,14 @@ async def test_the_code_is_sent_before_the_answer_and_both_answers_take_the_floo
     await _ask(client, "0899999998")
     unknown_took = loop.time() - started
 
-    assert known_took >= 0.3
-    assert unknown_took >= 0.3
+    # Allow two clock ticks under the floor. On Windows before Python 3.13,
+    # time.monotonic ticks every ~15.6 ms (GetTickCount64): asyncio may wake
+    # a sleeper up to one tick early, and reading the clock loses up to one
+    # more. Without this the test failed about 1 run in 20 there. On a fine
+    # clock (Linux, Python 3.13 on Windows) this is microseconds.
+    early = 2 * time.get_clock_info("monotonic").resolution + 0.001
+    assert known_took >= 0.3 - early
+    assert unknown_took >= 0.3 - early
 
 
 async def test_the_code_comes_through_line_and_resets_the_password_everywhere(
