@@ -1800,8 +1800,9 @@ async def _submit_per_choice(
     only in `field_name`. Returns None when every row made it, or the reply
     to send when it stopped partway.
 
-    The whole design rests on `submitted`: each choice is appended to it and
-    COMMITTED the moment Go accepts that row, so a retry re-sends only what is
+    The whole design rests on `submitted`: each choice is appended to it in
+    the same transaction as its row, and confirm_conversation commits both
+    (after the last row, or when one fails), so a retry re-sends only what is
     genuinely missing. Without it, a farmer whose 3rd row failed would, on
     tapping ยืนยัน again, write rows 1 and 2 a second time -- and Go cannot
     protect them, because SubmitTaskForUser deliberately allows repeat
@@ -1809,7 +1810,7 @@ async def _submit_per_choice(
     dissectAnswer has no idempotency guard. Duplicated farm records are worse
     than a failed save: nobody notices them.
 
-    Sequential, not gathered: per-row commit ordering is the point, and a
+    Sequential, not gathered: one connection, per-row ordering, and a
     handful of rows inside one webhook request is well within the reply
     window. HandlerNotSupported is deliberately re-raised -- it is a
     permanent "this form isn't built yet", it fails on the first row before
@@ -1831,7 +1832,8 @@ async def _submit_per_choice(
                     user_id=str(conversation.user_id),
                     task_id=str(conversation.task_id),
                     answer={**base_payload, field_name: choice_id},
-                )
+                ),
+                session=session,
             )
         except HandlerNotSupported:
             # Permanent and identical for every row -- let
@@ -1871,19 +1873,13 @@ async def _submit_per_choice(
             )
 
         submitted = [*submitted, choice_id]
-        # Saved per row, not once at the end: a crash or a Vercel timeout
-        # must never lose the record of what already reached Go.
-        #
-        # But NOT by committing `session`: confirm_conversation holds a
-        # FOR UPDATE lock on the conversation for this whole fan-out, and a
-        # COMMIT releases it. Committing here let a second ยืนยัน take the
-        # lock after the first plot, read submitted=[plot 1] with the status
-        # still ACTIVE, and send plots 2 and 3 alongside this request (caught
-        # by test_two_simultaneous_confirms_write_each_plot_once). So the
-        # record is written through its own short session instead -- a
-        # different table from the locked row, so it never waits on it --
-        # and the lock stays held until confirm_conversation's final commit.
-        await db.chat.record_submitted(row, submitted)
+        # Recorded per row, in the same transaction as the row itself, so a
+        # failure further on keeps exactly what was saved and a retry sends
+        # only the rest (confirm_conversation commits both). Never committed
+        # here: that would release confirm_conversation's lock mid-fan-out
+        # and let a second ยืนยัน send the remaining plots again (caught by
+        # test_two_simultaneous_confirms_write_each_plot_once).
+        await db.chat.record_submitted(row, submitted, session=session)
 
     return None
 
@@ -1982,6 +1978,9 @@ async def confirm_conversation(
                 base_payload=answer_payload,
             )
             if partial is not None:
+                # Keep the plots that did save, and the record of them; the
+                # conversation stays awaiting confirmation for the retry.
+                await session.commit()
                 return partial
         else:
             await submit_task(
@@ -1989,7 +1988,8 @@ async def confirm_conversation(
                     user_id=str(conversation.user_id),
                     task_id=str(conversation.task_id),
                     answer=answer_payload,
-                )
+                ),
+                session=session,
             )
     except HandlerNotSupported:
         # A permanent failure, not a transient one -- Go is correctly saying

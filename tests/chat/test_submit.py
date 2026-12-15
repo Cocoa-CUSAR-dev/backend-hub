@@ -1,12 +1,13 @@
 """src/chat/submit.py: the chat saves a confirmed answer through the same
-function the mobile app's POST /tasks calls, in-process, in its own session.
+function the mobile app's POST /tasks calls, in-process, in the caller's
+session and without committing (docs-and-plan#368).
 
 The answer's rules (validation, handler table, permission) are
-tests/db/test_answers.py's job; these tests are about the hand-over.
+tests/db/test_answers.py's job; these tests are about the hand-over. That a
+confirm uses one connection is tests/integration/test_confirm_one_connection.py.
 """
 
 import uuid
-from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -25,57 +26,36 @@ def _submission() -> TaskSubmission:
     return TaskSubmission(user_id=str(USER_ID), task_id=str(TASK_ID), answer=ANSWER)
 
 
-class _Sessions:
-    """Stands in for async_session_maker: hands out one fake session and
-    remembers whether it was opened and closed."""
-
-    def __init__(self) -> None:
-        self.session = MagicMock(name="own_session")
-        self.opened = 0
-        self.closed = 0
-
-    def __call__(self):  # type: ignore[no-untyped-def]
-        @asynccontextmanager
-        async def open_session():  # type: ignore[no-untyped-def]
-            self.opened += 1
-            try:
-                yield self.session
-            finally:
-                self.closed += 1
-
-        return open_session()
-
-
 @pytest.fixture
-def sessions():  # type: ignore[no-untyped-def]
-    fake = _Sessions()
+def service():  # type: ignore[no-untyped-def]
     actor = Actor(user_id=USER_ID, roles=frozenset({"farmer"}), perms=frozenset(), channel="line")
     with (
-        patch("src.chat.submit.async_session_maker", fake),
         patch("src.chat.submit.load_actor", AsyncMock(return_value=actor)) as load_actor,
         patch("src.chat.submit.answers.submit", AsyncMock()) as submit,
     ):
-        fake.actor = actor  # type: ignore[attr-defined]
-        fake.load_actor = load_actor  # type: ignore[attr-defined]
-        fake.submit = submit  # type: ignore[attr-defined]
-        yield fake
+        yield MagicMock(actor=actor, load_actor=load_actor, submit=submit)
 
 
-async def test_saves_the_answer_as_the_person_who_gave_it(sessions) -> None:  # type: ignore[no-untyped-def]
-    await submit_task(_submission())
+async def test_saves_the_answer_as_the_person_who_gave_it(service) -> None:  # type: ignore[no-untyped-def]
+    session = MagicMock(name="callers_session")
+
+    await submit_task(_submission(), session=session)
 
     # The person, loaded with their roles and permissions, on the LINE channel:
-    sessions.load_actor.assert_awaited_once_with(sessions.session, USER_ID, "line")
+    service.load_actor.assert_awaited_once_with(session, USER_ID, "line")
     # ... then the app's own function, with real ids (not the strings the chat holds):
-    sessions.submit.assert_awaited_once_with(sessions.session, sessions.actor, TASK_ID, ANSWER)
+    service.submit.assert_awaited_once_with(session, service.actor, TASK_ID, ANSWER, commit=False)
 
 
-async def test_runs_in_its_own_session_and_closes_it(sessions) -> None:  # type: ignore[no-untyped-def]
-    """confirm_conversation holds a row lock on its own session; the service
-    commits when it finishes, so it must not be handed that one."""
-    await submit_task(_submission())
+async def test_leaves_committing_to_the_caller(service) -> None:  # type: ignore[no-untyped-def]
+    """confirm_conversation holds a row lock on this session; a commit would
+    release it and let a second confirm save the same rows again."""
+    session = MagicMock(commit=AsyncMock())
 
-    assert (sessions.opened, sessions.closed) == (1, 1)
+    await submit_task(_submission(), session=session)
+
+    session.commit.assert_not_awaited()
+    assert service.submit.await_args.kwargs == {"commit": False}
 
 
 @pytest.mark.parametrize(
@@ -87,13 +67,12 @@ async def test_runs_in_its_own_session_and_closes_it(sessions) -> None:  # type:
     ],
     ids=lambda e: type(e).__name__,
 )
-async def test_a_refusal_reaches_the_conversation_unchanged(sessions, refusal) -> None:  # type: ignore[no-untyped-def]
+async def test_a_refusal_reaches_the_conversation_unchanged(service, refusal) -> None:  # type: ignore[no-untyped-def]
     """The conversation tells HandlerNotSupported (permanent) from anything
     else (retry) by type, so the service's error must not be wrapped."""
-    sessions.submit.side_effect = refusal
+    service.submit.side_effect = refusal
 
     with pytest.raises(type(refusal)) as raised:
-        await submit_task(_submission())
+        await submit_task(_submission(), session=MagicMock())
 
     assert raised.value is refusal
-    assert sessions.closed == 1  # the session is closed on the failure path too

@@ -25,7 +25,7 @@ from uuid import UUID, uuid4
 
 from src import clock, db
 from src.actor import Actor, require
-from src.database import Session, transaction
+from src.database import Session, savepoint, transaction
 from src.exceptions import (
     AnswerRejectedByDatabase,
     Forbidden,
@@ -130,7 +130,12 @@ async def _open_yet(session: Session, task_id: UUID) -> None:
 
 
 async def submit(
-    session: Session, actor: Actor, task_id: UUID, answer: dict[str, Any]
+    session: Session,
+    actor: Actor,
+    task_id: UUID,
+    answer: dict[str, Any],
+    *,
+    commit: bool = True,
 ) -> AnswerSavedOut:
     """Save the caller's answer to a task and write it into its handler table.
 
@@ -138,6 +143,10 @@ async def submit(
     single-submit one takes a new answer each time too, as in Go (the app
     edits instead once it sees COMPLETED). Not before the task opens
     (TaskNotOpenYet, 409).
+
+    commit=False saves inside the caller's transaction and leaves committing
+    to the caller: the chat confirm holds a row lock that a commit here would
+    release (docs-and-plan#368).
     """
     require(actor, "create:response:own")
     user_id = _caller(actor)
@@ -149,7 +158,7 @@ async def submit(
     stored = {**answer, "task_id": str(task_id)}
     response_id = uuid4()
     try:
-        async with transaction(session):
+        async with transaction(session) if commit else savepoint(session):
             await db.tasks.insert_response(
                 session,
                 response_id=response_id,
