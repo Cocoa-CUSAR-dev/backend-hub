@@ -20,6 +20,7 @@ _CLEANUP_TABLES = (
     "notify.reminder_recipient",
     "notify.reminder_schedule",
     "chat.conversation_answer",
+    "chat.line_webhook_event",
     "chat.conversation",
     "auth.line_identity",
     "form.assignment",

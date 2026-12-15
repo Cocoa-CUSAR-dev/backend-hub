@@ -296,6 +296,14 @@ CREATE TABLE chat.conversation_answer (
     CONSTRAINT ck_conversation_answer_source CHECK (source IN ('guided_flow', 'llm_extracted'))
 );
 
+-- database V40 (docs-and-plan#371): LINE webhook events already taken.
+CREATE TABLE chat.line_webhook_event (
+    webhook_event_id character varying(64) NOT NULL,
+    received_at timestamp without time zone NOT NULL DEFAULT now(),
+    CONSTRAINT pk_line_webhook_event PRIMARY KEY (webhook_event_id)
+);
+CREATE INDEX idx_line_webhook_event_received ON chat.line_webhook_event (received_at);
+
 -- notify.* -- reminder scheduling + delivery log (ADR 0005/0006). Mirrors
 -- src/reminders/models.py; the database repo's Flyway migration is the real
 -- source of this shape.
