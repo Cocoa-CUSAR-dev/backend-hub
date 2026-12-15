@@ -1,9 +1,14 @@
+import asyncio
+import sys
+import time
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from pydantic import BaseModel
 
 from src.exceptions import LLMUnavailable
+from src.llm import client
 from src.llm.client import complete, extract_slots, generate_follow_up
 
 
@@ -76,7 +81,7 @@ async def test_complete_returns_the_stripped_text_with_timeout_and_retries() -> 
 
     kwargs = mock.await_args.kwargs
     assert kwargs["messages"] == [{"role": "user", "content": "เกลา"}]
-    assert (kwargs["timeout"], kwargs["num_retries"]) == (20.0, 2)
+    assert 19.0 < kwargs["timeout"] <= 20.0
 
 
 @pytest.mark.parametrize("content", ["", "   ", None])
@@ -97,3 +102,68 @@ async def test_complete_turns_a_provider_error_into_unavailable() -> None:
         pytest.raises(LLMUnavailable),
     ):
         await complete("เกลา", timeout=1.0)
+
+
+# ---- the wait is bounded (docs-and-plan#373) -------------------------------
+
+
+async def test_one_attempt_ends_at_its_timeout_and_the_client_does_not_retry() -> None:
+    """The OpenAI client retried twice on its own: 3 x 6 s for a reply."""
+    seen: dict[str, object] = {}
+
+    async def never_answers(**kwargs: object) -> None:
+        seen.update(kwargs)
+        await asyncio.sleep(60)
+
+    fake_litellm = SimpleNamespace(acompletion=never_answers)
+    started = time.perf_counter()
+    with patch.dict(sys.modules, {"litellm": fake_litellm}), pytest.raises(TimeoutError):
+        await client._acompletion(model="m", messages=[], timeout=0.2)
+
+    assert time.perf_counter() - started < 1.0
+    assert (seen["max_retries"], seen["num_retries"]) == (0, 0)
+
+
+async def test_follow_up_has_a_timeout_too() -> None:
+    mock = AsyncMock(return_value=_mock_completion("?"))
+    with patch("src.llm.client._acompletion", new=mock):
+        await generate_follow_up("plot_id", context="")
+
+    assert mock.await_args.kwargs["timeout"] > 0
+
+
+async def test_complete_retries_a_provider_error_within_its_time() -> None:
+    mock = AsyncMock(side_effect=[RuntimeError("503"), _mock_completion("ได้แล้ว")])
+    with (
+        patch("src.llm.client._acompletion", new=mock),
+        patch("src.llm.client._RETRY_PAUSE_SECONDS", 0.01),
+    ):
+        assert await complete("เกลา", timeout=20.0, retries=2) == "ได้แล้ว"
+
+    first, second = (call.kwargs["timeout"] for call in mock.await_args_list)
+    assert second < first
+
+
+async def test_complete_spends_at_most_its_timeout_in_all() -> None:
+    """A model that does not answer: one attempt uses the whole time and no
+    retry starts after it (the diary took 3 x 20 s)."""
+
+    async def until_timeout(*, timeout: float, **_: object) -> None:
+        await asyncio.sleep(timeout)
+        raise TimeoutError
+
+    mock = AsyncMock(side_effect=until_timeout)
+    started = time.perf_counter()
+    with patch("src.llm.client._acompletion", new=mock), pytest.raises(LLMUnavailable):
+        await complete("เกลา", timeout=0.5, retries=2)
+
+    assert time.perf_counter() - started < 0.8
+    assert mock.await_count == 1
+
+
+async def test_complete_gives_up_when_too_little_time_is_left_to_retry() -> None:
+    mock = AsyncMock(side_effect=RuntimeError("503"))
+    with patch("src.llm.client._acompletion", new=mock), pytest.raises(LLMUnavailable):
+        await complete("เกลา", timeout=1.0, retries=5)
+
+    assert mock.await_count == 1
