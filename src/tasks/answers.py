@@ -12,7 +12,8 @@ Only the form's own checked fields reach the handler table (dissect's
 allow-list), so a hand-made request can't set a column the form never asks.
 
 A farmer may only file, or edit, an answer about one of their own farms
-(farmer_farm).
+(farmer_farm). Anyone may only pick their own station, hub, batch or harvest:
+those choices are loaded for the caller (forms.detail.load_form).
 Hub collectors and processors record work on other people's farms, so their
 farm choice is not limited. Go checked neither.
 
@@ -25,7 +26,7 @@ from uuid import UUID, uuid4
 
 from src import clock, db
 from src.actor import Actor, require
-from src.database import Session, transaction
+from src.database import Session, savepoint, transaction
 from src.exceptions import (
     AnswerRejectedByDatabase,
     Forbidden,
@@ -57,11 +58,13 @@ def _caller(actor: Actor) -> UUID:
 
 async def _form_for(session: Session, user_id: UUID, task_id: UUID) -> tuple[UUID, str, FormOut]:
     """(form_id, handler, form) of a task the caller may see; NotFound
-    otherwise, the same rule as the task list and the task form."""
+    otherwise, the same rule as the task list and the task form. The form's
+    station/hub/batch/harvest choices are the caller's own, so the answer
+    check refuses someone else's."""
     task_form = None
     if await db.tasks.task_visible_to(session, user_id, task_id):
         task_form = await db.forms.form_of_task(session, task_id)
-    form = await load_form(session, task_form.form_id) if task_form else None
+    form = await load_form(session, task_form.form_id, user_id) if task_form else None
     if task_form is None or form is None or task_form.handler is None:
         raise NotFound(_NO_FORM)
     return task_form.form_id, task_form.handler, form
@@ -131,7 +134,12 @@ async def _open_yet(session: Session, task_id: UUID) -> None:
 
 
 async def submit(
-    session: Session, actor: Actor, task_id: UUID, answer: dict[str, Any]
+    session: Session,
+    actor: Actor,
+    task_id: UUID,
+    answer: dict[str, Any],
+    *,
+    commit: bool = True,
 ) -> AnswerSavedOut:
     """Save the caller's answer to a task and write it into its handler table.
 
@@ -139,6 +147,10 @@ async def submit(
     single-submit one takes a new answer each time too, as in Go (the app
     edits instead once it sees COMPLETED). Not before the task opens
     (TaskNotOpenYet, 409).
+
+    commit=False saves inside the caller's transaction and leaves committing
+    to the caller: the chat confirm holds a row lock that a commit here would
+    release (docs-and-plan#368).
     """
     require(actor, "create:response:own")
     user_id = _caller(actor)
@@ -150,7 +162,7 @@ async def submit(
     stored = {**answer, "task_id": str(task_id)}
     response_id = uuid4()
     try:
-        async with transaction(session):
+        async with transaction(session) if commit else savepoint(session):
             await db.tasks.insert_response(
                 session,
                 response_id=response_id,
