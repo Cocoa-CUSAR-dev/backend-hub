@@ -173,7 +173,9 @@ async def submit(
                 submitted_at=clock.utc_now_naive(),
                 status="COMPLETED",
             )
-            await dissect.dissect(session, handler, stored, checked_fields(form))
+            row = await dissect.dissect(session, handler, stored, checked_fields(form))
+            if row:
+                await db.tasks.record_response_row(session, response_id, handler, row)
     except AnswerRejectedByDatabase as error:
         raise _labelled(error, form) from error
     _completed(actor, user_id, form_id, "submit")
@@ -190,8 +192,11 @@ async def edit(
     """Rewrite one of the caller's answers to a task: `response_id`, or the
     most recent one when None (Go's PUT /tasks without an id).
 
-    As in Go, only the saved answer changes; the row written into the
-    handler table at submit time is left as it was.
+    The row the answer wrote into the handler table at submit time is
+    updated too, in the same transaction: every column that is one of the
+    form's questions takes the new answer's value (None where the new answer
+    leaves it out). An answer from before docs-and-plan#381 has no
+    recorded row, so only its saved answer changes, as in Go.
     """
     require(actor, "update:response:own")
     user_id = _caller(actor)
@@ -202,17 +207,26 @@ async def edit(
     target = response_id or await db.tasks.latest_response_id(session, user_id, task_id)
     if target is None:
         raise NotFound(_NO_RESPONSE)
-    async with transaction(session):
-        updated = await db.tasks.update_response(
-            session,
-            response_id=target,
-            task_id=task_id,
-            user_id=user_id,
-            answer={**answer, "task_id": str(task_id)},
-            submitted_at=clock.utc_now_naive(),
-        )
-        if not updated:
-            raise NotFound(_NO_RESPONSE)
+    stored = {**answer, "task_id": str(task_id)}
+    try:
+        async with transaction(session):
+            updated = await db.tasks.update_response(
+                session,
+                response_id=target,
+                task_id=task_id,
+                user_id=user_id,
+                answer=stored,
+                submitted_at=clock.utc_now_naive(),
+            )
+            if not updated:
+                raise NotFound(_NO_RESPONSE)
+            row = await db.tasks.response_row(session, target)
+            if row is not None:
+                fields = checked_fields(form)
+                values = {field: stored.get(field) for field in fields}
+                await dissect.rewrite(session, row.handler, row.row_pk, values, fields)
+    except AnswerRejectedByDatabase as error:
+        raise _labelled(error, form) from error
     _completed(actor, user_id, form_id, "edit")
     return AnswerSavedOut(message=EDITED, response_id=target)
 

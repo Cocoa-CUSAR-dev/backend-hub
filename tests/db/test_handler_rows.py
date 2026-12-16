@@ -73,6 +73,47 @@ async def test_insert_row_casts_json_answers_to_the_column_types(probe: AsyncSes
     assert row.note is None
 
 
+async def test_primary_key_and_insert_returning_it(probe: AsyncSession) -> None:
+    key = await db.handler_rows.primary_key(probe, PROBE)
+    types = await db.handler_rows.column_types(probe, PROBE)
+
+    returned = await db.handler_rows.insert_row(
+        probe, PROBE, {"farm_id": str(uuid4()), "amount": 1}, types, key
+    )
+    no_key = await db.handler_rows.insert_row(probe, PROBE, {"farm_id": str(uuid4())}, types)
+
+    probe_id = (
+        await probe.execute(text("SELECT probe_id FROM agriculture.probe_rows WHERE amount = 1"))
+    ).scalar()
+    assert key == ["probe_id"]
+    assert returned == {"probe_id": str(probe_id)}
+    assert no_key is None
+    assert await db.handler_rows.primary_key(probe, "agriculture.no_such_table") == []
+
+
+async def test_update_row_rewrites_only_that_row(probe: AsyncSession) -> None:
+    types = await db.handler_rows.column_types(probe, PROBE)
+    key = await db.handler_rows.primary_key(probe, PROBE)
+    mine = await db.handler_rows.insert_row(
+        probe, PROBE, {"farm_id": str(uuid4()), "amount": 1, "note": "a"}, types, key
+    )
+    await db.handler_rows.insert_row(probe, PROBE, {"farm_id": str(uuid4()), "amount": 2}, types)
+    assert mine is not None
+
+    assert await db.handler_rows.update_row(
+        probe, PROBE, mine, {"amount": "5.5", "note": None}, types
+    )
+    assert not await db.handler_rows.update_row(
+        probe, PROBE, {"probe_id": str(uuid4())}, {"amount": 9}, types
+    )
+    assert not await db.handler_rows.update_row(probe, PROBE, mine, {}, types)
+
+    rows = (
+        await probe.execute(text("SELECT amount, note FROM agriculture.probe_rows ORDER BY amount"))
+    ).all()
+    assert [(float(r.amount), r.note) for r in rows] == [(2.0, None), (5.5, None)]
+
+
 async def test_names_are_checked_before_they_reach_sql(probe: AsyncSession) -> None:
     with pytest.raises(ValueError, match="identifier"):
         await db.handler_rows.column_types(probe, "agriculture.probe_rows; DROP")

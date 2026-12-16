@@ -779,6 +779,17 @@ CREATE TABLE form.response_correction_log (
     CONSTRAINT fk_response_correction_log_response FOREIGN KEY (response_id) REFERENCES form.response (response_id),
     CONSTRAINT fk_response_correction_log_user FOREIGN KEY (corrected_by) REFERENCES auth.user_account (user_id)
 );
+-- Which handler-table row an answer wrote, so an edit or a correction updates
+-- it too (docs-and-plan#381): the database repo's V45.
+CREATE TABLE form.response_row (
+    response_id uuid NOT NULL,
+    handler character varying NOT NULL,
+    row_pk jsonb NOT NULL,
+    created_at timestamp without time zone NOT NULL DEFAULT now(),
+    CONSTRAINT pk_response_row PRIMARY KEY (response_id),
+    CONSTRAINT fk_response_row_response FOREIGN KEY (response_id)
+        REFERENCES form.response (response_id) ON DELETE CASCADE
+);
 -- ...and chat.conversation's timestamps, which the review table uses to tell
 -- which conversation sent an answer (V1 baseline; the ORM model maps neither).
 ALTER TABLE chat.conversation
