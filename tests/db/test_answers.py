@@ -13,7 +13,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src import clock
 from src.actor import Actor
 from src.exceptions import Forbidden, HandlerNotSupported, Invalid, NotFound, TaskNotOpenYet
-from src.forms import detail, registry
+from src.forms import detail, registry, responses
+from src.forms.schemas import CorrectionIn
 from src.tasks import answers, dissect
 from tests.db.conftest import insert
 
@@ -297,6 +298,80 @@ async def test_collectors_edit_an_answer_about_any_farm(
 
     [row] = await _rows(db_session, "SELECT answer FROM form.response")
     assert row.answer["farm_id"] == second
+
+
+# ---- the handler-table row follows edits and corrections (docs-and-plan#381) ------
+
+
+async def _probe_row(session: AsyncSession) -> Any:
+    [row] = await _rows(session, "SELECT weight_kg, note FROM agriculture.probe_answers")
+    return row
+
+
+async def test_editing_an_answer_updates_the_row_it_wrote(
+    db_session: AsyncSession, task: UUID
+) -> None:
+    me = await _farmer(db_session)
+    farm = await _farm(db_session, me)
+    saved = await answers.submit(
+        db_session, me, task, {"farm_id": farm, "weight_kg": 1, "note": "เช้า"}
+    )
+    [link] = await _rows(db_session, "SELECT response_id, handler, row_pk FROM form.response_row")
+    assert (link.response_id, link.handler, list(link.row_pk)) == (
+        saved.response_id,
+        "probe_answers",
+        ["probe_id"],
+    )
+
+    await answers.edit(db_session, me, task, {"farm_id": farm, "weight_kg": 3})
+
+    row = await _probe_row(db_session)
+    assert (float(row.weight_kg), row.note) == (3.0, None)  # a dropped answer empties it
+
+
+async def test_an_answer_with_no_recorded_row_only_changes_the_answer(
+    db_session: AsyncSession, task: UUID
+) -> None:
+    """Answers from before form.response_row: which row was theirs is unknown."""
+    me = await _farmer(db_session)
+    farm = await _farm(db_session, me)
+    await answers.submit(db_session, me, task, {"farm_id": farm, "weight_kg": 1})
+    await db_session.execute(text("DELETE FROM form.response_row"))
+
+    await answers.edit(db_session, me, task, {"farm_id": farm, "weight_kg": 3})
+
+    assert float((await _probe_row(db_session)).weight_kg) == 1.0
+    [response] = await _rows(db_session, "SELECT answer FROM form.response")
+    assert response.answer["weight_kg"] == 3
+
+
+async def test_a_correction_updates_the_row_the_answer_wrote(
+    db_session: AsyncSession, task: UUID
+) -> None:
+    me = await _farmer(db_session)
+    farm = await _farm(db_session, me)
+    saved = await answers.submit(
+        db_session, me, task, {"farm_id": farm, "weight_kg": 1, "note": "เช้า"}
+    )
+    form_id = (
+        await db_session.execute(
+            text("SELECT form_id FROM form.task_form WHERE task_id = :t"), {"t": task}
+        )
+    ).scalar()
+    researcher = Actor(
+        user_id=(await _farmer(db_session)).user_id,
+        roles=frozenset({"researcher"}),
+        perms=frozenset({"update:response:all"}),
+        channel="api",
+    )
+    assert saved.response_id is not None
+
+    await responses.correct(
+        db_session, researcher, form_id, saved.response_id, "weight_kg", CorrectionIn(value="13")
+    )
+
+    row = await _probe_row(db_session)
+    assert (float(row.weight_kg), row.note) == (13.0, "เช้า")  # only that field
 
 
 # ---- the task's window (docs-and-plan#349) ----------------------------------------
