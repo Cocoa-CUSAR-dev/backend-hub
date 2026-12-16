@@ -41,6 +41,7 @@ from src.forms.schemas import (
     ReviewFieldOut,
     SubmissionOut,
 )
+from src.system_log import events
 from src.tasks import dissect
 
 DEFAULT_PAGE_SIZE = 50
@@ -458,6 +459,18 @@ async def correct(
                 reason=f"cleared: {field_name} changed, and this no longer fits it",
                 corrected_at=now,
             )
+    # Field name only: old and new values live in response_correction_log.
+    events.record(
+        "answer_corrected",
+        category="research",
+        user_id=actor.user_id,
+        roles=actor.roles,
+        form_id=form_id,
+        props={"field": field_name, "cleared": len(orphaned), "reason_given": reason is not None},
+    )
+    events.complete_flow(
+        "review_correct", user_id=actor.user_id, roles=actor.roles, form_id=form_id
+    )
     sources = await _sources(session, form.task_id, [found], all_questions)
     labels: Labels = {}
     if coercion.is_choice(question.input_type):

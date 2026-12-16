@@ -20,7 +20,8 @@ from src.config import settings
 from src.exceptions import Unauthorized
 
 _ALGORITHM = "HS256"
-TokenType = Literal["access", "sso"]
+TokenType = Literal["access", "sso", "line_link"]
+LINE_LINK_TTL = timedelta(hours=1)
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,6 +68,24 @@ def issue_sso_token(user_id: UUID) -> tuple[str, UUID, datetime]:
         algorithm=_ALGORITHM,
     )
     return token, jti, expires_at
+
+
+def issue_line_link_token(line_user_id: str) -> str:
+    """Whose LINE account a link sent in the chat belongs to. Only the bot can
+    make one, for the person it is answering; it can link, never sign in."""
+    return jwt.encode(
+        {"sub": line_user_id, "typ": "line_link", "exp": utc_now() + LINE_LINK_TTL},
+        settings.JWT_KEY,
+        algorithm=_ALGORITHM,
+    )
+
+
+def read_line_link_token(token: str) -> str | None:
+    """The LINE user id, or None when this is not a valid link token."""
+    try:
+        return str(_decode(token, "line_link")["sub"])
+    except Unauthorized:
+        return None
 
 
 def _decode(token: str, expected: TokenType) -> dict[str, Any]:

@@ -15,6 +15,7 @@ import pytest
 from src.actor import Actor
 from src.chat.submit import submit_task
 from src.exceptions import Forbidden, HandlerNotSupported, Invalid
+from src.system_log import events
 from src.tasks.schemas import TaskSubmission
 
 USER_ID = uuid.uuid4()
@@ -56,6 +57,26 @@ async def test_leaves_committing_to_the_caller(service) -> None:  # type: ignore
 
     session.commit.assert_not_awaited()
     assert service.submit.await_args.kwargs == {"commit": False}
+
+
+async def test_the_save_belongs_to_the_conversations_flow(service) -> None:  # type: ignore[no-untyped-def]
+    """The events the save records (answer submitted, ...) are part of the
+    chat's fill_form attempt, whose id is the conversation's, and carry the
+    LINE channel -- and only while this save runs."""
+    seen: dict[str, object] = {}
+
+    async def record(*_: object, **__: object) -> None:
+        seen["flow_id"] = events._flow_id.get()
+        seen["channel"] = events._client.get()
+
+    service.submit.side_effect = record
+    conversation_id = uuid.uuid4()
+
+    await submit_task(_submission(), session=MagicMock(), flow_id=conversation_id)
+
+    assert seen == {"flow_id": conversation_id, "channel": "line"}
+    assert events._flow_id.get() is None
+    assert events._client.get() is None
 
 
 @pytest.mark.parametrize(

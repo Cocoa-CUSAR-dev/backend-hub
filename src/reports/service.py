@@ -17,6 +17,7 @@ from src.actor import Actor, require
 from src.database import Session
 from src.exceptions import Invalid
 from src.reports import xlsx
+from src.system_log import events
 
 SHEETS = ("FARM", "HARVEST")
 PAGE_SIZE = 500
@@ -67,4 +68,10 @@ async def raw_data_xlsx(session: Session, actor: Actor, sheets: list[str] | None
                 harvest_after = harvests[-1]
     stamp = clock.bangkok_now().strftime("%Y%m%d_%H%M")
     content = await asyncio.to_thread(writer.finish)
+    events.complete_flow(
+        "export_report",
+        user_id=actor.user_id,
+        roles=actor.roles,
+        props={"sheets": chosen, "bytes": len(content)},
+    )
     return Export(content=content, filename=f"raw_data_{stamp}.xlsx")

@@ -5,13 +5,13 @@ from uuid import UUID
 from fastapi import APIRouter, BackgroundTasks, Depends
 
 from src import clock, db
-from src.auth.service import load_actor
+from src.auth.service import line_link_url, load_actor
 from src.chat import intent, reuse, service, text_parsing
 from src.chat.chat_form import load_chat_form
 from src.chat.constants import PAUSE_LABEL, ActiveSubstate
 from src.chat.intent import Intent
 from src.chat.ui import messages
-from src.chat.ui.flex_builders import build_diary_flex, build_quick_ack_flex
+from src.chat.ui.flex_builders import build_diary_flex, build_link_flex, build_quick_ack_flex
 from src.chat.ui.schemas import QuickReplyOption
 from src.config import settings
 from src.database import Session, async_session_maker
@@ -43,6 +43,8 @@ from src.line.service import (
 )
 from src.llm import client as llm_client
 from src.sso.client import mint_sso_token
+from src.system_log import events as system_events
+from src.system_log import line_join
 
 router = APIRouter(prefix="/line", tags=["line"])
 logger = logging.getLogger(__name__)
@@ -382,17 +384,20 @@ async def _handle_event(event: Event) -> None:
     routing each event type to the right place, not deciding what a farmer's
     answer means.
     """
-    if not await _first_delivery(event):
-        logger.info("skipped a redelivered LINE event")
-        return
-    if isinstance(event, MessageEvent):
-        await _handle_message(event)
-    elif isinstance(event, FollowEvent):
-        await _handle_follow(event)
-    elif isinstance(event, PostbackEvent):
-        await _handle_postback(event)
-    else:
-        logger.info("unhandled event type: %s", type(event).__name__)
+    # Runs after the webhook has answered LINE, so the chat's system-log
+    # events are written when this event is done (src/system_log/events.py).
+    async with system_events.collecting():
+        if not await _first_delivery(event):
+            logger.info("skipped a redelivered LINE event")
+            return
+        if isinstance(event, MessageEvent):
+            await _handle_message(event)
+        elif isinstance(event, FollowEvent):
+            await _handle_follow(event)
+        elif isinstance(event, PostbackEvent):
+            await _handle_postback(event)
+        else:
+            logger.info("unhandled event type: %s", type(event).__name__)
 
 
 async def _pending_tasks(
@@ -485,6 +490,23 @@ async def _reply_for_intent(
     await reply_text(reply_token, text, quick_reply=messages.START_QUICK_REPLY)
 
 
+async def _send_link_card(event: MessageEvent | PostbackEvent | FollowEvent, *, title: str) -> bool:
+    """The card to sign up or link by themselves; False when there is no page
+    to send them to (LINE_LINK_URL unset)."""
+    url = line_link_url(event.source.user_id)
+    if not url:
+        return False
+    card = build_link_flex(messages.LINK_TEXT, url, title=title)
+    await reply_flex(event.reply_token, messages.LINK_ALT_TEXT, card)
+    return True
+
+
+async def _reply_not_linked(event: MessageEvent | PostbackEvent) -> None:
+    await line_join.seen(event.source.user_id)
+    if not await _send_link_card(event, title=messages.LINK_TITLE):
+        await reply_text(event.reply_token, messages.NOT_LINKED)
+
+
 async def _handle_follow(event: FollowEvent) -> None:
     """A farmer just added the OA as a friend (US2-11 / docs-and-plan#185).
 
@@ -493,13 +515,15 @@ async def _handle_follow(event: FollowEvent) -> None:
     A reply is used rather than a push: the follow event carries a reply
     token, and replies don't spend the monthly push quota.
 
-    An unlinked farmer is pointed at a human on purpose. HOW a LINE account
-    gets linked is ADR 0002, still undecided -- inventing a procedure here
-    would be a promise this service can't keep.
+    An unlinked farmer gets the link page (LINE_LINK_URL) to sign up or link
+    by themselves, and is logged from here on (system_log/line_join.py).
+    Without that setting they are pointed at a human, as before.
     """
     user_id = await _resolve_user_id(event.source.user_id)
     if user_id is None:
-        await reply_text(event.reply_token, messages.WELCOME_NOT_LINKED)
+        await line_join.followed(event.source.user_id)
+        if not await _send_link_card(event, title=messages.LINK_TITLE_WELCOME):
+            await reply_text(event.reply_token, messages.WELCOME_NOT_LINKED)
         return
     await reply_text(
         event.reply_token,
@@ -518,7 +542,7 @@ async def _reply_unsupported_message_type(event: MessageEvent) -> None:
     """
     user_id = await _resolve_user_id(event.source.user_id)
     if user_id is None:
-        await reply_text(event.reply_token, messages.NOT_LINKED)
+        await _reply_not_linked(event)
         return
 
     async with async_session_maker() as session:
@@ -552,7 +576,7 @@ async def _handle_location_message(event: MessageEvent, message: LocationMessage
 
     user_id = await _resolve_user_id(event.source.user_id)
     if user_id is None:
-        await reply_text(event.reply_token, messages.NOT_LINKED)
+        await _reply_not_linked(event)
         return
 
     async with async_session_maker() as session:
@@ -589,7 +613,7 @@ async def _handle_message(event: MessageEvent) -> None:
     if isinstance(message, TextMessageContent):
         user_id = await _resolve_user_id(event.source.user_id)
         if user_id is None:
-            await reply_text(event.reply_token, messages.NOT_LINKED)
+            await _reply_not_linked(event)
             return
 
         async with async_session_maker() as session:
@@ -684,7 +708,7 @@ async def _handle_postback(event: PostbackEvent) -> None:
         task_id, task_form_id, handler = args
         user_id = await _resolve_user_id(event.source.user_id)
         if user_id is None:
-            await reply_text(event.reply_token, messages.NOT_LINKED)
+            await _reply_not_linked(event)
             return
 
         async with async_session_maker() as session:
@@ -758,7 +782,7 @@ async def _handle_postback(event: PostbackEvent) -> None:
         decision, task_id, task_form_id, handler = args
         user_id = await _resolve_user_id(event.source.user_id)
         if user_id is None:
-            await reply_text(event.reply_token, messages.NOT_LINKED)
+            await _reply_not_linked(event)
             return
 
         async with async_session_maker() as session:

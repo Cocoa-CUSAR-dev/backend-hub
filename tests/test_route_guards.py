@@ -41,6 +41,12 @@ PUBLIC = frozenset(
         ("POST", "/api/v1/auth/line/login"),
         ("POST", "/api/v1/auth/line/link"),
         ("POST", "/api/v1/auth/sso/exchange"),
+        # System log: the login and register screens record events before
+        # there is anyone to identify, and need the settings to know what to
+        # record. A bearer token, when sent, is still checked (optional_actor),
+        # and without one only register/login events are kept.
+        ("POST", "/api/v1/system-log/events"),
+        ("GET", "/api/v1/system-log/config"),
     }
 )
 

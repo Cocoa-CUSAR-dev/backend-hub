@@ -377,6 +377,13 @@ def two_farmers(
         db.agriculture, "plot_ids_of_farmer", AsyncMock(side_effect=lambda _s, u: plots.get(u, []))
     )
     monkeypatch.setattr(plot_picker.settings, "PLOT_SCOPE_MODE", "farmer")
+    # Scoping asks for the user's roles first (hub collectors and processors
+    # see every farm), so these users are plain farmers.
+    monkeypatch.setattr(
+        db.auth,
+        "roles_and_permissions",
+        AsyncMock(return_value=(frozenset({"farmer"}), frozenset())),
+    )
     task_id = uuid4()
     fake_db["form_of_task"].return_value = _task_form(task_id)
     fake_db["load_form"].side_effect = lambda *_: _activity_form()
