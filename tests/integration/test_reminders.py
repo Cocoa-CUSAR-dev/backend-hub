@@ -4,6 +4,7 @@ tests/reminders/test_jobs.py mock all of that out. Skipped unless
 RUN_DB_TESTS is set (see tests/integration/conftest.py).
 """
 
+import asyncio
 import uuid
 from datetime import datetime, time
 from unittest.mock import AsyncMock, patch
@@ -579,3 +580,49 @@ async def test_schedule_stays_on_while_someone_may_still_get_the_role(
 
     multicast.assert_awaited_once()
     assert multicast.await_args.args[0] == ["Ucreator"]
+
+
+async def test_overlapping_runs_send_each_reminder_once(db_session: AsyncSession) -> None:
+    """docs-and-plan#372: the log is written after the multicast, so a second
+    run that started while the first was still sending found nobody logged
+    and sent everything again (600 messages instead of 300 in the load test).
+    Two real runs, each on its own connections, the first still sending when
+    the second starts."""
+    user_id = await seed_user_with_line_identity(db_session, line_user_id="Ureminder372")
+    task_id, _ = await seed_task_form(db_session, open_at=_PAST)
+    await _seed_schedule(db_session, task_id=task_id, created_by=user_id, time_of_day=time(8, 0))
+
+    async def slow_send(to: list[str], _message: str) -> tuple[list[str], list[str]]:
+        await asyncio.sleep(0.3)
+        return to, []
+
+    send = AsyncMock(side_effect=slow_send)
+    with (
+        patch("src.reminders.jobs.bangkok_now") as mock_now,
+        patch("src.reminders.jobs.multicast_text_batched", new=send),
+    ):
+        mock_now.return_value = datetime(2026, 9, 7, 17, 0, tzinfo=_BANGKOK)
+        await asyncio.gather(check_and_send_reminders(), check_and_send_reminders())
+
+    sent = [line_id for call in send.await_args_list for line_id in call.args[0]]
+    assert sent == ["Ureminder372"]
+    assert await _log_rows(db_session, task_id) == [("sent", "push")]
+
+
+async def test_a_run_after_the_last_one_ended_still_sends(db_session: AsyncSession) -> None:
+    """The lock ends with the run: the next run is not shut out."""
+    user_id = await seed_user_with_line_identity(db_session, line_user_id="Ureminder372b")
+    task_id, _ = await seed_task_form(db_session, open_at=_PAST)
+    await _seed_schedule(db_session, task_id=task_id, created_by=user_id, time_of_day=time(8, 0))
+
+    with (
+        patch("src.reminders.jobs.bangkok_now") as mock_now,
+        patch("src.reminders.jobs.multicast_text_batched", new=_all_succeed()) as send,
+    ):
+        mock_now.return_value = datetime(2026, 9, 7, 17, 0, tzinfo=_BANGKOK)
+        await check_and_send_reminders()
+        await db_session.execute(text("DELETE FROM notify.reminder_log"))
+        await db_session.commit()
+        await check_and_send_reminders()
+
+    assert send.await_count == 2
