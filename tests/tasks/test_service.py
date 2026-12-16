@@ -218,10 +218,31 @@ async def test_get_form_returns_the_form_and_its_version(fake_db: dict[str, Asyn
     fake_db["form_of_task"].return_value = task_form
     fake_db["load_form"].return_value = form
 
-    out = await service.get_form(SESSION, _actor(), task_id)
+    actor = _actor()
+    out = await service.get_form(SESSION, actor, task_id)
 
     assert (out.form, out.version) == (form, 2)
-    fake_db["load_form"].assert_awaited_once_with(SESSION, task_form.form_id)
+    # Loaded for the caller: their own stations, hubs, batches and harvests only.
+    fake_db["load_form"].assert_awaited_once_with(SESSION, task_form.form_id, actor.user_id)
+
+
+async def test_a_researcher_reading_a_form_sees_every_choice(
+    fake_db: dict[str, AsyncMock],
+) -> None:
+    task_id = uuid4()
+    task_form = _task_form(task_id)
+    fake_db["form_of_task"].return_value = task_form
+    fake_db["load_form"].return_value = FormOut(
+        form_id=task_form.form_id,
+        title="F",
+        description=None,
+        is_multiple_submit=False,
+        sections=[],
+    )
+
+    await service.get_form(SESSION, _actor(FARMER_PERMS | {"read:form:all"}), task_id)
+
+    fake_db["load_form"].assert_awaited_once_with(SESSION, task_form.form_id, None)
 
 
 async def test_get_form_not_found_for_a_task_without_a_form(

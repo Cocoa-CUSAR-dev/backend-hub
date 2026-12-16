@@ -12,7 +12,8 @@ Only the form's own checked fields reach the handler table (dissect's
 allow-list), so a hand-made request can't set a column the form never asks.
 
 A farmer may only file, or edit, an answer about one of their own farms
-(farmer_farm).
+(farmer_farm). Anyone may only pick their own station, hub, batch or harvest:
+those choices are loaded for the caller (forms.detail.load_form).
 Hub collectors and processors record work on other people's farms, so their
 farm choice is not limited. Go checked neither.
 
@@ -56,11 +57,13 @@ def _caller(actor: Actor) -> UUID:
 
 async def _form_for(session: Session, user_id: UUID, task_id: UUID) -> tuple[UUID, str, FormOut]:
     """(form_id, handler, form) of a task the caller may see; NotFound
-    otherwise, the same rule as the task list and the task form."""
+    otherwise, the same rule as the task list and the task form. The form's
+    station/hub/batch/harvest choices are the caller's own, so the answer
+    check refuses someone else's."""
     task_form = None
     if await db.tasks.task_visible_to(session, user_id, task_id):
         task_form = await db.forms.form_of_task(session, task_id)
-    form = await load_form(session, task_form.form_id) if task_form else None
+    form = await load_form(session, task_form.form_id, user_id) if task_form else None
     if task_form is None or form is None or task_form.handler is None:
         raise NotFound(_NO_FORM)
     return task_form.form_id, task_form.handler, form

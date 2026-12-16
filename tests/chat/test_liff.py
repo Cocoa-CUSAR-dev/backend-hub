@@ -447,7 +447,8 @@ async def test_start_task_uses_the_tasks_own_form_not_the_one_in_the_body(
 ) -> None:
     """A hand-made request naming another form (or handler) can't make the
     bot walk through a form the caller was never given."""
-    _override_liff_user(uuid4())
+    user_id = uuid4()
+    _override_liff_user(user_id)
     reply = ConversationReply(
         conversation_id=uuid4(), substate=ActiveSubstate.AWAITING_INPUT, text="คำถามแรก"
     )
@@ -471,7 +472,7 @@ async def test_start_task_uses_the_tasks_own_form_not_the_one_in_the_body(
         )
 
     assert resp.status_code == 200
-    load_mock.assert_awaited_once_with(None, str(task_form.form_id))
+    load_mock.assert_awaited_once_with(None, str(task_form.form_id), user_id)
     kind_mock.assert_called_once_with(None, "farm_activity")
     assert last_mock.await_args.args[2] == "farm_activity"
     assert start_mock.await_args.kwargs["task_form_id"] == task_form.form_id

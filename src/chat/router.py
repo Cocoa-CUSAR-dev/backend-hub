@@ -7,6 +7,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends
 from src import clock, db
 from src.auth.service import load_actor
 from src.chat import intent, reuse, service, text_parsing
+from src.chat.chat_form import load_chat_form
 from src.chat.constants import PAUSE_LABEL, ActiveSubstate
 from src.chat.intent import Intent
 from src.chat.ui import messages
@@ -17,7 +18,6 @@ from src.database import Session, async_session_maker
 from src.db.models import Conversation
 from src.diary import service as diary_service
 from src.exceptions import ConversationNotFound, Forbidden
-from src.forms.detail import load_chat_form
 from src.line import parent_picker, temp_task_picker
 from src.line.client import (
     Event,
@@ -221,7 +221,7 @@ async def _confirm_and_reply(reply_token: str, line_user_id: str, conversation_i
         if conversation is None:
             await reply_text(reply_token, "ไม่พบบทสนทนานี้แล้ว")
             return
-        form = await load_chat_form(session, str(conversation.task_form_id))
+        form = await load_chat_form(session, str(conversation.task_form_id), conversation.user_id)
         reply = await service.confirm_conversation(
             session, conversation_id=conversation.conversation_id, form=form
         )
@@ -290,7 +290,7 @@ async def _edit_and_reply(reply_token: str, conversation_id: UUID) -> None:
         if blocked is not None:
             await reply_confirm_prompt(reply_token, blocked, conversation.conversation_id)
             return
-        form = await load_chat_form(session, str(conversation.task_form_id))
+        form = await load_chat_form(session, str(conversation.task_form_id), conversation.user_id)
         questions = await service.editable_questions(
             session, conversation_id=conversation.conversation_id, form=form
         )
@@ -335,7 +335,7 @@ async def _handle_confirmation_step_text(
         if conversation is None:
             await reply_text(event.reply_token, "ไม่พบบทสนทนานี้แล้ว")
             return
-        form = await load_chat_form(session, str(conversation.task_form_id))
+        form = await load_chat_form(session, str(conversation.task_form_id), conversation.user_id)
         reply = await service.confirmation_prompt(
             session, conversation_id=conversation_id, form=form
         )
@@ -562,7 +562,7 @@ async def _handle_location_message(event: MessageEvent, message: LocationMessage
             )
             return
 
-        form = await load_chat_form(session, str(conversation.task_form_id))
+        form = await load_chat_form(session, str(conversation.task_form_id), conversation.user_id)
         try:
             reply = await service.handle_location(
                 session,
@@ -643,7 +643,9 @@ async def _handle_message(event: MessageEvent) -> None:
                 )
                 return
 
-            form = await load_chat_form(session, str(conversation.task_form_id))
+            form = await load_chat_form(
+                session, str(conversation.task_form_id), conversation.user_id
+            )
             try:
                 reply = await service.handle_answer(
                     session,
@@ -694,12 +696,12 @@ async def _handle_postback(event: PostbackEvent) -> None:
                 session, user_id=user_id, task_id=UUID(task_id)
             )
             if existing is not None:
-                form = await load_chat_form(session, str(existing.task_form_id))
+                form = await load_chat_form(session, str(existing.task_form_id), existing.user_id)
                 reply = await service.resume_conversation(session, conversation=existing, form=form)
                 await _reply(event.reply_token, reply)
                 return
 
-            form = await load_chat_form(session, task_form_id)
+            form = await load_chat_form(session, task_form_id, user_id)
             parent_kind = await parent_picker.kind_for_handler(session, handler)
             parent_choices = None
             if parent_kind is not None:
@@ -759,7 +761,7 @@ async def _handle_postback(event: PostbackEvent) -> None:
             return
 
         async with async_session_maker() as session:
-            form = await load_chat_form(session, task_form_id)
+            form = await load_chat_form(session, task_form_id, user_id)
             # Same double-tap/race guard as the "start" branch above --
             # this offer can only have been sent for a task with no
             # resumable conversation at the time, but time has passed
@@ -769,7 +771,9 @@ async def _handle_postback(event: PostbackEvent) -> None:
                 session, user_id=user_id, task_id=UUID(task_id)
             )
             if existing is not None:
-                resume_form = await load_chat_form(session, str(existing.task_form_id))
+                resume_form = await load_chat_form(
+                    session, str(existing.task_form_id), existing.user_id
+                )
                 reply = await service.resume_conversation(
                     session, conversation=existing, form=resume_form
                 )
@@ -819,7 +823,9 @@ async def _handle_postback(event: PostbackEvent) -> None:
             if conversation is None:
                 await reply_text(event.reply_token, "ไม่พบบทสนทนานี้แล้ว")
                 return
-            form = await load_chat_form(session, str(conversation.task_form_id))
+            form = await load_chat_form(
+                session, str(conversation.task_form_id), conversation.user_id
+            )
             try:
                 reply = await service.start_next_submission(
                     session, conversation_id=conversation.conversation_id, form=form
@@ -854,7 +860,9 @@ async def _handle_postback(event: PostbackEvent) -> None:
             if conversation is None:
                 await reply_text(event.reply_token, "ไม่พบบทสนทนานี้แล้ว")
                 return
-            form = await load_chat_form(session, str(conversation.task_form_id))
+            form = await load_chat_form(
+                session, str(conversation.task_form_id), conversation.user_id
+            )
             try:
                 if action == "multi_toggle":
                     reply = await service.toggle_choice(
@@ -885,7 +893,9 @@ async def _handle_postback(event: PostbackEvent) -> None:
             if conversation is None:
                 await reply_text(event.reply_token, "ไม่พบบทสนทนานี้แล้ว")
                 return
-            form = await load_chat_form(session, str(conversation.task_form_id))
+            form = await load_chat_form(
+                session, str(conversation.task_form_id), conversation.user_id
+            )
             try:
                 reply = await service.begin_edit(
                     session,

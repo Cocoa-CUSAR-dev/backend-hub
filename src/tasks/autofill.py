@@ -89,7 +89,7 @@ async def autofill(session: Session, actor: Actor, task_id: UUID) -> AutofillOut
     if last is None:
         return None
     # The form as it is now, not as it was when the last answer was given.
-    form = await load_form(session, task_form.form_id)
+    form = await load_form(session, task_form.form_id, user_id)
     if form is None:
         raise NotFound(_NO_FORM)
     offer = sanitize_answer(last.answer, offered_questions(form), snapshot.parent_fields)

@@ -174,3 +174,33 @@ class TestFarmerOwnedIdsSwitch:
                 await plot_picker.farmer_owned_ids(session, uuid.uuid4(), "fertilizer_id") is None
             )
         session.execute.assert_not_awaited()
+
+    async def test_a_farmer_is_scoped_to_their_own_farms(self) -> None:
+        farms = [uuid.uuid4()]
+        with (
+            patch.object(settings, "PLOT_SCOPE_MODE", "farmer"),
+            patch.object(
+                db.auth,
+                "roles_and_permissions",
+                new=AsyncMock(return_value=(frozenset({"farmer"}), frozenset())),
+            ),
+            patch.object(db.agriculture, "farm_ids_of_farmer", new=AsyncMock(return_value=farms)),
+        ):
+            owned = await plot_picker.farmer_owned_ids(MagicMock(), uuid.uuid4(), "farm_id")
+        assert owned == {str(farms[0])}
+
+    async def test_a_hub_collector_or_processor_sees_every_farm(self) -> None:
+        """E2E H-L3-1: a collector owns no farm, so scoping left them none."""
+        for roles in ({"hub_collector"}, {"processor"}, {"farmer", "hub_collector"}):
+            with (
+                patch.object(settings, "PLOT_SCOPE_MODE", "farmer"),
+                patch.object(
+                    db.auth,
+                    "roles_and_permissions",
+                    new=AsyncMock(return_value=(frozenset(roles), frozenset())),
+                ),
+                patch.object(db.agriculture, "farm_ids_of_farmer", new=AsyncMock()) as farms,
+            ):
+                owned = await plot_picker.farmer_owned_ids(MagicMock(), uuid.uuid4(), "farm_id")
+            assert owned is None, roles
+            farms.assert_not_awaited()

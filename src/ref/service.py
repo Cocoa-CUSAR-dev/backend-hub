@@ -25,6 +25,7 @@ from uuid import UUID
 from src import db
 from src.actor import Actor, require
 from src.database import Session
+from src.db.ref import Choice
 from src.exceptions import Forbidden, Invalid, NotFound
 
 UNKNOWN_KEY = "Constant key not found"
@@ -214,6 +215,61 @@ def _caller(actor: Actor) -> UUID:
     return actor.user_id
 
 
+async def _hub_rows(session: Session, user_id: UUID) -> list[tuple[str, str]]:
+    """(hub_id, name) of the hubs this user collects for."""
+    return [(str(i), _text(n)) for i, n in await db.processing.hub_choices(session, user_id)]
+
+
+async def _harvest_rows(
+    session: Session, user_id: UUID, hub_id: str | None = None
+) -> list[tuple[str, str]]:
+    """(harvest_id, "<farm name> (<date>)") of the harvests at this user's hubs."""
+    hub_ids = await db.processing.hub_ids_of_collector(session, user_id)
+    harvests = await db.collection.harvest_choices(session, hub_ids, hub_id)
+    names = await db.agriculture.farm_names(
+        session, list({farm for _, farm, _ in harvests if farm is not None})
+    )
+    return [
+        (str(i), _named(names.get(farm) if farm else None, when))
+        for i, farm, when in harvests
+        if farm in names  # Go joined the farm: a harvest with no farm row is left out
+    ]
+
+
+async def _station_rows(session: Session, user_id: UUID) -> list[tuple[str, str]]:
+    """(processing_station_id, name) of this processor's stations."""
+    return [(str(i), _text(n)) for i, n in await db.processing.station_choices(session, user_id)]
+
+
+async def _batch_rows(
+    session: Session, user_id: UUID, station_id: str | None = None
+) -> list[tuple[str, str]]:
+    """(batch_id, "<origin> (<date>)") of the batches at this processor's stations."""
+    batches = await db.processing.batch_choices(session, user_id, station_id)
+    return [(str(i), _named(o, when)) for i, o, when in batches]
+
+
+# A form field whose choices are the answering user's own rows, not a ref
+# table: everyone's stations and hubs used to be offered, and batch/harvest
+# have no ref table at all, so their dropdowns were empty (E2E P-A4-1, P-A5-1).
+_OWNED_BY_FIELD = {
+    "hub_id": _hub_rows,
+    "harvest_id": _harvest_rows,
+    "processing_station_id": _station_rows,
+    "batch_id": _batch_rows,
+}
+OWNED_FIELDS = frozenset(_OWNED_BY_FIELD)
+
+
+async def owned_choices(session: Session, user_id: UUID, field_name: str) -> list[Choice] | None:
+    """`field_name`'s choices for this user: only their own hubs, harvests,
+    stations or batches. None when the field is not one of those."""
+    rows = _OWNED_BY_FIELD.get(field_name)
+    if rows is None:
+        return None
+    return [Choice(id=i, name=n) for i, n in await rows(session, user_id)]
+
+
 async def _own_rows(
     session: Session, actor: Actor, key: str, filters: Filters
 ) -> list[dict[str, Any]] | None:
@@ -229,30 +285,17 @@ async def _own_rows(
     if key in ("hub", "harvest"):
         require(actor, "read:hub:own")
         if key == "hub":
-            hubs = await db.processing.hub_choices(session, _caller(actor))
-            return [{"hub_id": str(i), "hub_name": _text(n)} for i, n in hubs]
-        hub_ids = await db.processing.hub_ids_of_collector(session, _caller(actor))
-        harvests = await db.collection.harvest_choices(session, hub_ids, filters.get("hub_id"))
-        names = await db.agriculture.farm_names(
-            session, list({farm for _, farm, _ in harvests if farm is not None})
-        )
-        return [
-            {"harvest_id": str(i), "name": _named(names.get(farm) if farm else None, when)}
-            for i, farm, when in harvests
-            if farm in names  # Go joined the farm: a harvest with no farm row is left out
-        ]
+            hubs = await _hub_rows(session, _caller(actor))
+            return [{"hub_id": i, "hub_name": n} for i, n in hubs]
+        harvests = await _harvest_rows(session, _caller(actor), filters.get("hub_id"))
+        return [{"harvest_id": i, "name": n} for i, n in harvests]
     if key in ("processing_station", "batch"):
         require(actor, "read:station:own")
         if key == "processing_station":
-            stations = await db.processing.station_choices(session, _caller(actor))
-            return [
-                {"processing_station_id": str(i), "processing_station_name": _text(n)}
-                for i, n in stations
-            ]
-        batches = await db.processing.batch_choices(
-            session, _caller(actor), filters.get("station_id")
-        )
-        return [{"batch_id": str(i), "name": _named(o, when)} for i, o, when in batches]
+            stations = await _station_rows(session, _caller(actor))
+            return [{"processing_station_id": i, "processing_station_name": n} for i, n in stations]
+        batches = await _batch_rows(session, _caller(actor), filters.get("station_id"))
+        return [{"batch_id": i, "name": n} for i, n in batches]
     return None
 
 
