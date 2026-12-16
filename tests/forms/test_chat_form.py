@@ -109,7 +109,7 @@ async def test_the_form_comes_back_in_the_shape_the_conversation_reads() -> None
     with patch("src.forms.detail.load_form", AsyncMock(return_value=_form())) as load_form:
         detail = await load_chat_form(SESSION, FORM_ID)  # type: ignore[arg-type]
 
-    load_form.assert_awaited_once_with(SESSION, FORM_ID)
+    load_form.assert_awaited_once_with(SESSION, FORM_ID, None)
     # The form's id is called task_form_id everywhere in the chat:
     assert detail.task_form_id == str(FORM_ID)
     assert "form_id" not in detail.model_dump()
@@ -133,7 +133,7 @@ async def test_an_id_given_as_text_is_read_as_the_form_id() -> None:
     with patch("src.forms.detail.load_form", AsyncMock(return_value=_form())) as load_form:
         await load_chat_form(SESSION, str(FORM_ID))  # type: ignore[arg-type]
 
-    load_form.assert_awaited_once_with(SESSION, FORM_ID)
+    load_form.assert_awaited_once_with(SESSION, FORM_ID, None)
 
 
 async def test_a_form_that_does_not_exist_is_form_not_found() -> None:

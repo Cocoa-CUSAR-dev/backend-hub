@@ -72,7 +72,9 @@ def served_forms(monkeypatch: pytest.MonkeyPatch) -> Generator[None, None, None]
     nobody served, like a form that does not exist.
     """
 
-    async def load_served_form(_session: object, form_id: object) -> object:
+    async def load_served_form(
+        _session: object, form_id: object, _user_id: object = None
+    ) -> object:
         return SERVED_FORMS.get(form_id)  # type: ignore[call-overload]
 
     monkeypatch.setattr("src.forms.detail.load_form", load_served_form)

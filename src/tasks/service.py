@@ -130,7 +130,10 @@ async def get_form(session: Session, actor: Actor, task_id: UUID) -> TaskFormOut
     task_form = await db.forms.form_of_task(session, task_id)
     if task_form is None:
         raise NotFound("No form for this task")
-    form = await load_form(session, task_form.form_id)
+    # The one filling it in sees only their own stations, hubs, batches and
+    # harvests; a researcher reading any form sees every choice.
+    owner = None if actor.can("read:form:all") else _caller(actor)
+    form = await load_form(session, task_form.form_id, owner)
     if form is None:
         raise NotFound("No form for this task")
     return TaskFormOut(form=form, version=task_form.version)

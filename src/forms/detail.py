@@ -16,6 +16,11 @@ Ported from web-backend's FormRepository.fetchForm, choice rules included:
   parent id, so the client can filter by the parent answer.
 - One field whose choices can't be loaded gets an empty list and an error
   log; the rest of the form still loads.
+- Loaded for a user (`user_id`), the station, hub, batch and harvest fields
+  offer only that user's own rows (owned_choices in src/ref/service.py). Since an
+  OPTION answer must be one of its question's choices, the answer check then
+  refuses someone else's station too. Without a user (the researcher's form
+  view, the form builder) every ref row is offered, as before.
 """
 
 import logging
@@ -31,6 +36,7 @@ from src.db.ref import Choice
 from src.exceptions import FormNotFound
 from src.forms import registry
 from src.forms.schemas import ChoiceOut, FormDetail, FormOut, QuestionOut, SectionOut
+from src.ref.service import owned_choices
 
 logger = logging.getLogger(__name__)
 
@@ -69,8 +75,15 @@ async def _choice_source(session: Session, field_name: str) -> tuple[str, str, s
 
 
 async def _choices_for(
-    session: Session, field_name: str, dependency: FieldDependencyRow | None
+    session: Session,
+    field_name: str,
+    dependency: FieldDependencyRow | None,
+    user_id: UUID | None = None,
 ) -> list[Choice]:
+    if user_id is not None:
+        owned = await owned_choices(session, user_id, field_name)
+        if owned is not None:
+            return owned
     if field_name == "grade_code":
         return await db.ref.grade_codes(session)
     table, id_column, name_column = await _choice_source(session, field_name)
@@ -118,7 +131,10 @@ async def ref_label(session: Session, field_name: str, value: str) -> str | None
 
 
 async def _all_choices(
-    session: Session, rows: Iterable[FormRow], dependencies: dict[str, FieldDependencyRow]
+    session: Session,
+    rows: Iterable[FormRow],
+    dependencies: dict[str, FieldDependencyRow],
+    user_id: UUID | None = None,
 ) -> dict[str, list[ChoiceOut]]:
     option_fields = dict.fromkeys(
         row.field_name for row in rows if row.input_type == OPTION and row.field_name
@@ -126,7 +142,7 @@ async def _all_choices(
     loaded: dict[str, list[ChoiceOut]] = {}
     for field_name in option_fields:
         try:
-            found = await _choices_for(session, field_name, dependencies.get(field_name))
+            found = await _choices_for(session, field_name, dependencies.get(field_name), user_id)
         except (LookupError, ValueError):
             logger.exception(
                 "could not load choices for an OPTION field -- returning none",
@@ -165,14 +181,15 @@ def _question(
     )
 
 
-async def load_form(session: Session, form_id: UUID) -> FormOut | None:
+async def load_form(session: Session, form_id: UUID, user_id: UUID | None = None) -> FormOut | None:
     """The whole form, or None if it does not exist. Sections and questions
-    keep their sort order; inactive ones are included with is_active false."""
+    keep their sort order; inactive ones are included with is_active false.
+    With `user_id`, the station/hub/batch/harvest choices are that user's own."""
     rows = await db.forms.form_rows(session, form_id)
     if not rows:
         return None
     dependencies = await registry.dependencies(session)
-    choices = await _all_choices(session, rows, dependencies)
+    choices = await _all_choices(session, rows, dependencies, user_id)
 
     sections: dict[UUID, SectionOut] = {}
     for row in rows:
@@ -221,18 +238,20 @@ def snake_keys(value: Any) -> Any:
     return value
 
 
-async def load_chat_form(session: Session, form_id: UUID | str) -> FormDetail:
+async def load_chat_form(
+    session: Session, form_id: UUID | str, user_id: UUID | None = None
+) -> FormDetail:
     """The form as the chatbot reads it: the same definition as `load_form`
     (what web-backend's GET /service/forms/{formId} used to hand the chatbot
     over HTTP), with snake_case keys and the id named `task_form_id`, the way
     chat.conversation calls it. FormNotFound if there is no such form, also
-    when `form_id` is not even an id.
+    when `form_id` is not even an id. `user_id` as in `load_form`.
     """
     try:
         wanted = form_id if isinstance(form_id, UUID) else UUID(form_id)
     except ValueError:
         raise FormNotFound(f"Form {form_id} not found") from None
-    form = await load_form(session, wanted)
+    form = await load_form(session, wanted, user_id)
     if form is None:
         raise FormNotFound(f"Form {form_id} not found")
     value = snake_keys(form.model_dump(mode="json", by_alias=True))
