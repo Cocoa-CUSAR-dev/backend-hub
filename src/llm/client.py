@@ -11,7 +11,10 @@ place (ADR 0004).
 litellm is imported on the first call, not with this module: importing it
 (with openai, aiohttp and huggingface_hub behind it) takes ~7 s, and every
 route paid that on a cold start although only the chatbot uses the LLM
-(docs-and-plan#326).
+(docs-and-plan#326). The import runs in a worker thread: on the event loop
+it stopped every other request for its whole length (25-38 s on a laptop,
+docs-and-plan#370). preload() starts it early, when the chat first needs it
+to be ready.
 
 Every call is one attempt bounded by its `timeout`, whatever the client
 underneath does (docs-and-plan#373). The OpenAI client retries twice on its
@@ -21,6 +24,8 @@ total time.
 """
 
 import asyncio
+import importlib
+import threading
 from typing import Any, cast
 
 from pydantic import BaseModel
@@ -28,12 +33,41 @@ from pydantic import BaseModel
 from src.config import settings
 from src.exceptions import LLMUnavailable
 
+_litellm: Any = None
+_preload_started = threading.Event()
+
+
+def _import_litellm() -> Any:
+    """Blocking, so only ever called in a worker thread. Two threads at once
+    are fine: Python's import lock makes the second wait for the first."""
+    global _litellm
+    module = importlib.import_module("litellm")
+    _litellm = module
+    return module
+
+
+def preload() -> None:
+    """Start importing litellm in a background thread and return at once. A
+    no-op once started. For code that will soon need the LLM (the LINE
+    webhook), so the first call finds it ready or nearly so."""
+    if _litellm is None and not _preload_started.is_set():
+        _preload_started.set()
+        threading.Thread(target=_import_litellm, name="import-litellm", daemon=True).start()
+
+
+async def _load_litellm() -> Any:
+    """litellm, imported in a worker thread the first time, never on the
+    event loop. Not counted in a call's timeout: the model has not been
+    asked yet."""
+    if _litellm is not None:
+        return _litellm
+    return await asyncio.to_thread(_import_litellm)
+
 
 async def _acompletion(*, timeout: float, **kwargs: Any) -> Any:
     """One litellm.acompletion attempt, over after `timeout` seconds at most.
     Imports litellm the first time it's needed."""
-    import litellm  # noqa: PLC0415 -- deliberately lazy, see the module docstring
-
+    litellm = await _load_litellm()
     async with asyncio.timeout(timeout):
         return await litellm.acompletion(timeout=timeout, max_retries=0, num_retries=0, **kwargs)
 
