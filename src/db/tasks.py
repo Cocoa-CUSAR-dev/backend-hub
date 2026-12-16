@@ -156,6 +156,14 @@ async def tasks_for_user(
     return [TaskRow(**row._mapping) for row in result]
 
 
+async def set_description(session: AsyncSession, task_id: UUID, description: str) -> None:
+    """The text the app and LINE show under the task's title."""
+    await session.execute(
+        text("UPDATE form.task SET description = :description WHERE task_id = :task_id"),
+        {"task_id": task_id, "description": description},
+    )
+
+
 async def task_window(session: AsyncSession, task_id: UUID) -> TaskWindow | None:
     """None if the task does not exist."""
     row = (
@@ -874,12 +882,4 @@ async def log_correction(
             "reason": reason,
             "corrected_at": corrected_at,
         },
-    )
-
-
-async def set_description(session: AsyncSession, task_id: UUID, description: str) -> None:
-    """The text the app and LINE show under the task's title."""
-    await session.execute(
-        text("UPDATE form.task SET description = :description WHERE task_id = :task_id"),
-        {"task_id": task_id, "description": description},
     )
