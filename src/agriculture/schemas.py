@@ -13,7 +13,7 @@ from uuid import UUID
 from pydantic import BaseModel, Field, StringConstraints
 
 from src.go_json import GoDate, GoTime
-from src.registration import GisPoint
+from src.registration import GisPoints
 
 Required = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
@@ -35,7 +35,7 @@ class FarmIn(BaseModel):
     line: str | None = None
     facebook: str | None = None
     # One point = the farm's location; two or more = its outline.
-    gis: list[GisPoint] = []
+    gis: GisPoints = []
 
 
 class PlotIn(BaseModel):
@@ -50,7 +50,7 @@ class PlotIn(BaseModel):
     watering_system_id: UUID | None = None
     found_date: str = ""
     # The plot outline (two or more points) and its area as the app measured it.
-    gis: list[GisPoint] = []
+    gis: GisPoints = []
     gis_area_m2: float = Field(default=0, ge=0)
 
 

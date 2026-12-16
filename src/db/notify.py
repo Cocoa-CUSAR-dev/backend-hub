@@ -300,3 +300,24 @@ async def record_reminders(
             for uid in user_ids
         ],
     )
+
+
+# ---- one reminder run at a time (docs-and-plan#372) ------------------------
+
+# Any fixed number, the same in every instance: it names the lock.
+_REMINDER_RUN_LOCK = 372_001
+
+
+async def try_lock_reminder_run(session: AsyncSession) -> bool:
+    """Takes the reminder run's lock for the session's current transaction, or
+    returns False at once when another run holds it. Released when that
+    transaction ends, also when the process dies mid-run.
+
+    A transaction-level advisory lock, so it is safe behind Neon's pooler
+    (transaction mode), where a session-level lock could stay with a pooled
+    connection.
+    """
+    result = await session.execute(
+        text("SELECT pg_try_advisory_xact_lock(:key)"), {"key": _REMINDER_RUN_LOCK}
+    )
+    return bool(result.scalar_one())

@@ -9,19 +9,28 @@ from uuid import UUID
 from pydantic import BaseModel
 
 from src.go_json import GoDate, GoTime
-from src.registration import GisPoint
+from src.registration import GisPoints
 
 
 class StationIn(BaseModel):
     processing_station_name: str | None = None
     hub_id: UUID | None = None
+    # YYYY-MM-DD; blank or missing means today (Bangkok), as for a hub.
+    found_date: str = ""
     address_detail: str | None = None
     # Optional in Go's request but NOT NULL in the table (Go answered 500).
     province_id: UUID
     district_id: UUID
     subdistrict_id: UUID
-    # Accepted for the app's sake but not stored, exactly as in Go.
-    gis: list[GisPoint] = []
+    # Go dropped these and the location although the app sends them and the
+    # table has the columns (E2E P-A3-2). Stored now, the same way as a hub's.
+    zip_code: str | None = None
+    contact_name: str | None = None
+    phone_number: str | None = None
+    line: str | None = None
+    facebook: str | None = None
+    # The station's location; only the first point is stored, as for a hub.
+    gis: GisPoints = []
 
 
 class StationCreatedOut(BaseModel):

@@ -540,7 +540,9 @@ CREATE TABLE storage.geo (
     source_type character varying(20),
     area_sq_m double precision,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
-    CONSTRAINT pk_geo PRIMARY KEY (geo_id)
+    CONSTRAINT pk_geo PRIMARY KEY (geo_id),
+    -- V8, widened by database V46 for a processing station's location.
+    CONSTRAINT chk_geo_source_type CHECK (source_type IN ('plot', 'region', 'hub', 'farm', 'processing_station'))
 );
 
 -- docs-and-plan#263: src/forms/registry.py also reads which table each
