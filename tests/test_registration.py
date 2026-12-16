@@ -1,10 +1,14 @@
 from datetime import date
+from uuid import uuid4
 
 import pytest
+from pydantic import BaseModel, ValidationError
 
 from src import clock, pagination, registration
+from src.collection.schemas import HubIn
 from src.exceptions import Invalid
-from src.registration import GisPoint
+from src.processing.schemas import StationIn
+from src.registration import GisPoint, GisPoints
 
 A = GisPoint(lat=13.7, lng=100.5)
 B = GisPoint(lat=13.8, lng=100.6)
@@ -51,3 +55,25 @@ def test_pagination_window_falls_back_like_go(
     page: int, page_size: int, expected: tuple[int, int]
 ) -> None:
     assert pagination.window(page, page_size) == expected
+
+
+@pytest.mark.parametrize("schema", [StationIn, HubIn], ids=lambda schema: schema.__name__)
+def test_a_null_location_is_no_location(schema: type[StationIn | HubIn]) -> None:
+    """E2E P-A3-1: "gis": null made the registration fail with Invalid input."""
+    body = {
+        "province_id": str(uuid4()),
+        "district_id": str(uuid4()),
+        "subdistrict_id": str(uuid4()),
+        "gis": None,
+    }
+    assert schema.model_validate(body).gis == []
+
+
+def test_gis_points_still_reads_points_and_refuses_bad_ones() -> None:
+    class Place(BaseModel):
+        gis: GisPoints = []
+
+    assert Place.model_validate({"gis": [{"lat": 1, "lng": 2}]}).gis == [GisPoint(lat=1, lng=2)]
+    assert Place.model_validate({}).gis == []
+    with pytest.raises(ValidationError):
+        Place.model_validate({"gis": [{"lat": 91, "lng": 0}]})

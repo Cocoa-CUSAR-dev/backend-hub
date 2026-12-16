@@ -7,8 +7,9 @@ from drifting apart.
 """
 
 from datetime import date
+from typing import Annotated
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, BeforeValidator, Field
 
 from src import clock
 from src.exceptions import Invalid
@@ -17,6 +18,12 @@ from src.exceptions import Invalid
 class GisPoint(BaseModel):
     lat: float = Field(ge=-90, le=90)
     lng: float = Field(ge=-180, le=180)
+
+
+# The app sends "gis": null when the map was opened but no point was set; that
+# means "no location", the same as leaving it out. Refusing it made the whole
+# registration fail with "Invalid input" (E2E P-A3-1).
+GisPoints = Annotated[list[GisPoint], BeforeValidator(lambda value: [] if value is None else value)]
 
 
 def found_date(value: str) -> date:

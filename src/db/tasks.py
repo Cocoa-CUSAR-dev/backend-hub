@@ -875,3 +875,11 @@ async def log_correction(
             "corrected_at": corrected_at,
         },
     )
+
+
+async def set_description(session: AsyncSession, task_id: UUID, description: str) -> None:
+    """The text the app and LINE show under the task's title."""
+    await session.execute(
+        text("UPDATE form.task SET description = :description WHERE task_id = :task_id"),
+        {"task_id": task_id, "description": description},
+    )
