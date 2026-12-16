@@ -42,6 +42,9 @@ class _Table:
     # The query parameter that filters this table by the column of the same
     # name. Every such column is a uuid, so the value is parsed as one.
     filter_by: str | None = None
+    # The column the list is sorted by, in Thai dictionary order (thai_order).
+    # None keeps the table's own order (by id).
+    sort_by: str | None = None
 
 
 def _plain(table: str, *columns: str, flags: frozenset[str] = frozenset()) -> _Table:
@@ -109,8 +112,12 @@ _TABLES: dict[str, _Table] = {
     "weather_condition": _plain(
         "weather_condition_constant", "weather_condition_id", "weather_condition_name"
     ),
-    "province": _plain(
-        "province_constant", "province_id", "province_name_th", "province_name_en", "description"
+    "province": _Table(
+        "province_constant",
+        tuple(
+            (c, c) for c in ("province_id", "province_name_th", "province_name_en", "description")
+        ),
+        sort_by="province_name_th",
     ),
     "district": _Table(
         "district_constant",
@@ -125,6 +132,7 @@ _TABLES: dict[str, _Table] = {
             )
         ),
         filter_by="province_id",
+        sort_by="district_name_th",
     ),
     "subdistrict": _Table(
         "subdistrict_constant",
@@ -141,6 +149,7 @@ _TABLES: dict[str, _Table] = {
         # Not in Go's shape: lets the app fill the postcode without asking for "location".
         + (("zipcode", "zip_code"),),
         filter_by="district_id",
+        sort_by="subdistrict_name_th",
     ),
 }
 
@@ -189,6 +198,31 @@ def _row(
     return {
         out: bool(row[column]) if column in flags else _text(row[column]) for column, out in fields
     }
+
+
+# Thai vowels written before the consonant they follow in speech.
+_LEADING_VOWELS = frozenset("เแโใไ")
+# Tone marks and other signs that only break a tie between otherwise equal names.
+_TIE_MARKS = str.maketrans("", "", "\u0e47\u0e48\u0e49\u0e4a\u0e4b\u0e4c\u0e4d")
+
+
+def thai_order(name: str | None) -> tuple[str, str]:
+    """A sort key that puts Thai names in dictionary order: a leading vowel
+    (เ แ โ ใ ไ) counts after its consonant, so เชียงใหม่ sorts under ช, and
+    tone marks only decide between names that are otherwise the same.
+
+    Thai letters are in dictionary order in Unicode, apart from those two
+    rules. Sorted here rather than with a Postgres ICU collation, which the
+    database is not known to have."""
+    chars = list(name or "")
+    i = 0
+    while i < len(chars) - 1:
+        if chars[i] in _LEADING_VOWELS:
+            chars[i], chars[i + 1] = chars[i + 1], chars[i]
+            i += 1
+        i += 1
+    swapped = "".join(chars)
+    return swapped.translate(_TIE_MARKS), swapped
 
 
 def buddhist_label(moment: datetime | None) -> str | None:
@@ -317,6 +351,9 @@ async def constants(
             [column for column, _ in table.fields],
             where=(table.filter_by, parent) if table.filter_by and parent else None,
         )
+        if table.sort_by:
+            sort_by = table.sort_by
+            rows.sort(key=lambda row: thai_order(row[sort_by]))
         return [_row(row, table.fields, table.flags) for row in rows]
     if key == "location":
         zip_code, subdistrict_id = filters.get("zip_code"), filters.get("subdistrict_id")

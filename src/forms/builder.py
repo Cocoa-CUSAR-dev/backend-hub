@@ -248,6 +248,9 @@ async def update_form(session: Session, actor: Actor, form_id: UUID, body: FormU
             description=body.description,
             is_multiple_submit=body.is_multiple_submit,
         )
+        # The app and LINE show the task's description, not the form's: edit
+        # both, or they keep showing the old text (E2E XC-1).
+        await db.tasks.set_description(session, form.task_id, body.description or "")
         existing = await db.forms.section_ids_of(session, form_id)
         kept: list[UUID] = []
         for section in body.sections:

@@ -333,6 +333,14 @@ async def test_update_rewrites_adds_and_deletes(probe: AsyncSession, researcher:
         f=form.form_id,
     )
     assert tuple(stored) == (None, True)  # description cleared; the flag not sent, so kept
+    # The app shows the task's description: cleared with the form's (E2E XC-1).
+    task = await _row(
+        probe,
+        "SELECT t.description FROM form.task t JOIN form.task_form tf USING (task_id)"
+        " WHERE tf.form_id = :f",
+        f=form.form_id,
+    )
+    assert tuple(task) == ("",)
 
 
 async def test_update_checks_only_what_stays_active(probe: AsyncSession, researcher: Actor) -> None:

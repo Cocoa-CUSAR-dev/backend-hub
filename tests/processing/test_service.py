@@ -2,7 +2,7 @@
 station/batch grouping. Real-DB flow is in
 tests/db/test_collection_processing_service.py."""
 
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 from typing import Any
 from unittest.mock import AsyncMock
@@ -72,15 +72,66 @@ async def test_create_station_links_it_to_me(fake: dict[str, AsyncMock]) -> None
     me = _actor()
     hub_id = uuid4()
 
-    out = await service.create_station(
-        SESSION, me, _station_in(hub_id=str(hub_id), gis=[{"lat": 1, "lng": 2}])
-    )
+    out = await service.create_station(SESSION, me, _station_in(hub_id=str(hub_id)))
 
     kwargs = fake["insert_station"].await_args.kwargs
     assert (kwargs["processing_station_name"], kwargs["hub_id"]) == ("โรงหมัก", hub_id)
     assert kwargs["created_at"].tzinfo is None
     fake["link_processor_station"].assert_awaited_once_with(SESSION, me.user_id, out.station_id)
     assert out.message == "สร้างสถานีแปรรูปสำเร็จ"
+
+
+async def test_create_station_stores_every_field_and_its_location(
+    fake: dict[str, AsyncMock], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """E2E P-A3-2: these used to be dropped although the app sends them."""
+    insert_geo = AsyncMock()
+    monkeypatch.setattr(db.storage, "insert_geo", insert_geo)
+    me = _actor()
+
+    out = await service.create_station(
+        SESSION,
+        me,
+        _station_in(
+            found_date="2026-12-01",
+            zip_code="10200",
+            contact_name="สมชาย",
+            phone_number="0812345678",
+            line="somchai",
+            facebook="fb.com/somchai",
+            gis=[{"lat": 13.75, "lng": 100.5}, {"lat": 1, "lng": 2}],
+        ),
+    )
+
+    kwargs = fake["insert_station"].await_args.kwargs
+    assert kwargs["found_date"] == date(2026, 12, 1)
+    assert (
+        kwargs["zip_code"],
+        kwargs["contact_name"],
+        kwargs["phone_number"],
+        kwargs["line"],
+        kwargs["facebook"],
+    ) == ("10200", "สมชาย", "0812345678", "somchai", "fb.com/somchai")
+    geo = insert_geo.await_args.kwargs
+    assert (geo["wkt"], geo["code"], geo["source_type"], geo["uploaded_by"]) == (
+        "POINT(100.500000 13.750000)",
+        str(out.station_id),
+        "processing_station",
+        me.user_id,
+    )
+
+
+async def test_create_station_with_no_location_stores_none(
+    fake: dict[str, AsyncMock], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """E2E P-A3-1: the app sends "gis": null when the map had no point set."""
+    insert_geo = AsyncMock()
+    monkeypatch.setattr(db.storage, "insert_geo", insert_geo)
+
+    await service.create_station(SESSION, _actor(), _station_in(gis=None))
+
+    fake["insert_station"].assert_awaited_once()
+    insert_geo.assert_not_awaited()
 
 
 async def test_create_station_needs_a_processor_profile(fake: dict[str, AsyncMock]) -> None:

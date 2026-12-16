@@ -129,6 +129,27 @@ async def test_processor_registers_stations_and_sees_their_batches(
     assert (batch.batch_id, batch.quantity_kg) == (batch_id, 40)
 
 
+async def test_a_station_registered_with_a_map_point_keeps_it(db_session: AsyncSession) -> None:
+    me = await _person(db_session, "processor", {"create:station:own"})
+
+    created = await processing.create_station(
+        db_session,
+        me,
+        StationIn.model_validate({"gis": [{"lat": 13.95, "lng": 100.31}], **_place()}),
+    )
+
+    geo = (
+        await db_session.execute(
+            text(
+                "SELECT geom FROM storage.geo"
+                " WHERE source_type = 'processing_station' AND code = :c"
+            ),
+            {"c": str(created.station_id)},
+        )
+    ).scalar_one()
+    assert geo == "SRID=4326;POINT(100.310000 13.950000)"
+
+
 async def test_a_station_needs_a_processor_profile_and_a_real_hub(db_session: AsyncSession) -> None:
     no_profile = await _person(db_session, "farmer", {"create:station:own"})
     me = await _person(db_session, "processor", {"create:station:own"})
