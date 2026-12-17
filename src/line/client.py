@@ -77,6 +77,7 @@ __all__ = [
     "TextMessage",
     "TextMessageContent",
     "create_rich_menu",
+    "display_name",
     "link_rich_menu_to_user",
     "multicast",
     "parse_events",
@@ -179,6 +180,16 @@ async def multicast(to: list[str], messages: Sequence[Message]) -> None:
     """
     api = _api()
     await _messaging(api).multicast(MulticastRequest(to=to, messages=list(messages)))
+
+
+async def display_name(line_user_id: str) -> str | None:
+    """The name this person shows in LINE, or None when LINE won't say."""
+    try:
+        async with AsyncApiClient(_configuration) as api:
+            profile = await _messaging(api).get_profile(line_user_id, _request_timeout=3)
+        return str(profile.display_name)
+    except Exception:  # a label only: never worth failing a reply over
+        return None
 
 
 # ---- rich menus ------------------------------------------------------------

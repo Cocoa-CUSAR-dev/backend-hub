@@ -10,7 +10,7 @@ from uuid import UUID
 from pydantic import BaseModel
 
 from src.go_json import GoDate, GoTime
-from src.registration import GisPoint
+from src.registration import GisPoints
 
 
 class HubIn(BaseModel):
@@ -28,7 +28,7 @@ class HubIn(BaseModel):
     line: str | None = None
     facebook: str | None = None
     # The hub's location; only the first point is stored, as in Go.
-    gis: list[GisPoint] = []
+    gis: GisPoints = []
 
 
 class HubCreatedOut(BaseModel):

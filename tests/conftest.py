@@ -14,7 +14,6 @@ os.environ.setdefault("DATABASE_URL", "postgresql+asyncpg://test:test@localhost/
 os.environ.setdefault("CHATBOT_SERVICE_KEY", "test-service-key")
 os.environ.setdefault("CRON_SECRET", "test-cron-secret")
 os.environ.setdefault("JWT_KEY", "test-jwt-key-that-is-at-least-32-bytes-long")
-os.environ.setdefault("RESEARCHER_SIGNUP_CODE", "test-researcher-code")
 os.environ.setdefault("LINE_CHANNEL_SECRET", "test-secret")
 os.environ.setdefault("LINE_CHANNEL_ACCESS_TOKEN", "test-token")
 # Most tests use fake farm/plot choices with no agriculture.farmer_farm rows
@@ -40,3 +39,11 @@ async def _close_line_clients() -> AsyncGenerator[None, None]:
     from src.line import client as line_client  # noqa: PLC0415 -- after the env vars
 
     await line_client.close()
+
+
+@pytest.fixture(autouse=True)
+def _no_litellm_preload(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The LINE webhook starts importing litellm in a thread (llm.client.preload,
+    docs-and-plan#370). Tests mock the LLM, so the real import would only cost
+    time and fill the log with its warnings; tests/llm covers preload itself."""
+    monkeypatch.setattr("src.llm.client.preload", lambda: None)

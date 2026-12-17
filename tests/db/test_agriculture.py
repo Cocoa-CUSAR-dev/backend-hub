@@ -292,3 +292,37 @@ async def test_farm_names_cover_only_farms_that_exist(db_session: AsyncSession) 
 
     assert await db.agriculture.farm_names(db_session, [farm, uuid4()]) == {farm: "north"}
     assert await db.agriculture.farm_names(db_session, []) == {}
+
+
+async def test_insert_file_returns_its_id_and_files_by_ids_reads_it_back(
+    db_session: AsyncSession,
+) -> None:
+    me = await _farmer(db_session)
+    task_id = uuid4()
+
+    file_id = await db.storage.insert_file(
+        db_session,
+        file_name="a.jpg",
+        table_name="form.task",
+        ref_id=task_id,
+        code="task_photo",
+        original_name="leaf.jpg",
+        file_extension="jpg",
+        mime_type="image/jpeg",
+        file_size=3,
+        storage_path=f"tasks/{task_id}/a.jpg",
+        checksum="abc",
+        uploaded_by=me,
+        created_at=datetime(2026, 12, 15),
+    )
+    found = await db.storage.files_by_ids(db_session, [file_id, uuid4()])
+
+    assert list(found) == [file_id]
+    row = found[file_id]
+    assert (row.table_name, row.ref_id, row.code) == ("form.task", task_id, "task_photo")
+    assert (row.storage_path, row.uploaded_by, row.status) == (
+        f"tasks/{task_id}/a.jpg",
+        me,
+        "active",
+    )
+    assert await db.storage.files_by_ids(db_session, []) == {}

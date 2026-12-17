@@ -317,3 +317,17 @@ async def test_a_bad_id_in_a_filter_is_just_no_match(db_session: AsyncSession) -
 
     assert await service.constants(db_session, me, "district", Filters(province_id="nope")) == []
     assert await service.constants(db_session, me, "plot", Filters(farm_id="nope")) == []
+
+
+async def test_provinces_and_districts_come_in_thai_dictionary_order(
+    db_session: AsyncSession,
+) -> None:
+    me = await _user(db_session)
+    names = ["ลำปาง", "เชียงใหม่", "ขอนแก่น", "ชัยนาท"]
+    for name in names:
+        await insert(db_session, "ref.province_constant", province_name_th=name)
+
+    rows = await service.constants(db_session, me, "province")
+
+    listed = [r["province_name_th"] for r in rows if r["province_name_th"] in names]
+    assert listed == ["ขอนแก่น", "ชัยนาท", "เชียงใหม่", "ลำปาง"]

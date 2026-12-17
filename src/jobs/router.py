@@ -42,6 +42,7 @@ from pydantic.alias_generators import to_camel
 from src.chat.jobs import pause_idle_conversations
 from src.jobs.dependencies import require_cron_secret
 from src.reminders.jobs import check_and_send_reminders
+from src.system_log import service as system_log
 from src.tasks.recurrence import open_due_rounds
 
 router = APIRouter(
@@ -90,3 +91,18 @@ async def run_recurrence() -> JSONResponse:
 async def run_recurrence_by_get() -> JSONResponse:
     """The same, for a scheduler set up like the other cron jobs here (GET)."""
     return await run_recurrence()
+
+
+@router.get("/abandon-flows")
+async def run_abandon_flows() -> dict[str, str | int]:
+    """Marks attempts nobody touched for tracking.abandon_after_min as
+    abandoned (src/system_log). Wire to every 5 minutes; more often is
+    harmless, an attempt is only closed once."""
+    return {"status": "ok", "closed": await system_log.abandon_quiet_flows()}
+
+
+@router.get("/prune-logs")
+async def run_prune_logs() -> dict[str, str | int]:
+    """Deletes event_log and app_log rows older than log.retention_days.
+    Wire to once a night."""
+    return {"status": "ok", "deleted": await system_log.prune_logs()}

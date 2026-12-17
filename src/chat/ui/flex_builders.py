@@ -70,6 +70,65 @@ def build_quick_ack_flex(text: str) -> dict[str, Any]:
     }
 
 
+def build_link_flex(text: str, url: str, *, title: str) -> dict[str, Any]:
+    """The sign-up / link card for someone not linked yet: what to do, and one
+    button. The address stays behind the button -- it carries a long personal
+    token (auth.service.line_link_url), which as plain text looks like spam.
+    """
+    return {
+        "type": "bubble",
+        "size": "mega",
+        "header": {
+            "type": "box",
+            "layout": "vertical",
+            "backgroundColor": "#4A7C59",
+            "paddingAll": "lg",
+            "contents": [
+                {"type": "text", "text": "🌱 น้องโกโก้", "color": "#DDEBDD", "size": "sm"},
+                {
+                    "type": "text",
+                    "text": title,
+                    "weight": "bold",
+                    "color": "#ffffff",
+                    "size": "lg",
+                    "wrap": True,
+                    "margin": "sm",
+                },
+            ],
+        },
+        "body": {
+            "type": "box",
+            "layout": "vertical",
+            "spacing": "md",
+            "paddingAll": "lg",
+            "contents": [
+                {"type": "text", "text": text, "wrap": True, "color": "#333333"},
+                {
+                    "type": "text",
+                    "text": "ปุ่มนี้เป็นของคุณคนเดียว ใช้ได้ 1 ชั่วโมง กรุณาอย่าส่งต่อให้คนอื่นครับ",
+                    "wrap": True,
+                    "size": "xs",
+                    "color": "#888888",
+                },
+            ],
+        },
+        "footer": {
+            "type": "box",
+            "layout": "vertical",
+            "paddingAll": "lg",
+            "paddingTop": "none",
+            "contents": [
+                {
+                    "type": "button",
+                    "style": "primary",
+                    "color": "#4A7C59",
+                    "action": {"type": "uri", "label": "สมัคร / เชื่อมบัญชี", "uri": url},
+                },
+            ],
+        },
+    }
+
+
 def build_diary_flex(diary_text: str, history_url: str) -> dict[str, Any]:
     """The diary card pushed once generation finishes -- see
     src/chat/router.py's _generate_and_push_diary. `diary_text` is already
