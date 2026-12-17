@@ -272,8 +272,10 @@ def _choices_for(q: dict[str, Any], is_mandatory: bool) -> tuple[list[Choice], b
 # below and handle_location); the stored value is already in the
 # [{"lat", "lng"}] shape Go's isValidGeodata accepts.
 #
-# "upload" is a VARCHAR field_name convention (see form.question seed data)
-# for photo attachments, which still have nowhere to go from the chat.
+# Photo questions (input_type IMAGE since database V47, docs-and-plan#391)
+# are not in the set below: the chat has no photo flow yet, so they are
+# skipped, as before. The app uploads them (src/tasks/photos.py). Older
+# rows may still hold a VARCHAR field named "upload"; that is skipped too.
 # Filtered out at the form level (not just skipped when picking the next
 # question) so unsupported types never show up in the guided flow OR the
 # confirmation summary.

@@ -29,6 +29,8 @@ from src.agriculture.schemas import (
 )
 from src.database import Session, transaction
 from src.exceptions import Forbidden, Invalid, NotFound, Unavailable
+from src.photos import IMAGE_URL_SECONDS, TOO_BIG, WRONG_TYPE, image_type
+from src.photos import MAX_IMAGE_BYTES as MAX_IMAGE_BYTES  # the router reads it here
 from src.r2 import client as r2
 from src.system_log import events
 
@@ -37,8 +39,6 @@ logger = logging.getLogger(__name__)
 # One rai is 1,600 m^2; plot areas are stored in rai.
 SQ_M_PER_RAI = 1600
 
-MAX_IMAGE_BYTES = 5 * 1024 * 1024
-IMAGE_URL_SECONDS = 60 * 60
 # storage.file rows for farm photos: which table and kind they belong to.
 FARM_IMAGE_TABLE = "agriculture.farm"
 FARM_IMAGE_CODE = "farm_image"
@@ -200,18 +200,6 @@ async def list_plots(
     return [PlotOut.model_validate(plot, from_attributes=True) for plot in plots]
 
 
-def _image_type(data: bytes) -> tuple[str, str] | None:
-    """(mime type, extension) from the file's first bytes, for the formats
-    accepted. The name and the client's claimed type are not trusted."""
-    if data.startswith(b"\xff\xd8\xff"):
-        return "image/jpeg", "jpg"
-    if data.startswith(b"\x89PNG\r\n\x1a\n"):
-        return "image/png", "png"
-    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
-        return "image/webp", "webp"
-    return None
-
-
 async def upload_farm_image(
     session: Session, actor: Actor, farm_id: UUID, *, filename: str, data: bytes
 ) -> FarmImageOut:
@@ -227,10 +215,10 @@ async def upload_farm_image(
     if not await db.agriculture.farmer_owns_farm(session, user_id, farm_id):
         raise Forbidden("Not your farm")
     if len(data) > MAX_IMAGE_BYTES:
-        raise Invalid(fields={"image": "รูปต้องมีขนาดไม่เกิน 5 MB"})
-    kind = _image_type(data)
+        raise Invalid(fields={"image": TOO_BIG})
+    kind = image_type(data)
     if kind is None:
-        raise Invalid(fields={"image": "รองรับเฉพาะไฟล์ JPG, PNG หรือ WEBP"})
+        raise Invalid(fields={"image": WRONG_TYPE})
     mime_type, extension = kind
 
     object_name = f"{uuid4()}.{extension}"

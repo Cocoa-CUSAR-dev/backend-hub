@@ -548,3 +548,45 @@ async def test_a_multi_choice_answer_cant_be_corrected_yet(
     with pytest.raises(Invalid) as e:
         await _fix(db_session, places, "district_id", places.mueang)
     assert "multi-choice" in e.value.fields["value"]
+
+
+# ---- photos (docs-and-plan#391) -------------------------------------------------------
+
+
+async def test_photo_answers_come_with_a_signed_link(
+    db_session: AsyncSession,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.tasks import photos
+
+    s = db_session
+    task = await insert(s, "form.task", title="กิจกรรม")
+    form = await insert(s, "form.task_form", task_id=task, handler="farm_activity", version=1)
+    section = await insert(s, "form.section", form_id=form, title="a", sort_order=0)
+    await insert(
+        s, "form.question", section_id=section, field_name="upload", label="แนบภาพประกอบ",
+        input_type="IMAGE", sort_order=0,
+    )  # fmt: skip
+    farmer = await _user(s, "f")
+    assert task and form
+    file_id = await insert(
+        s, "storage.file", table_name="form.task", ref_id=task, code="task_photo",
+        storage_path=f"tasks/{task}/a.jpg", uploaded_by=farmer,
+    )  # fmt: skip
+    w = World(form, task, {}, farmer, farmer, farmer, {})
+    await _response(s, w, farmer, datetime(2026, 12, 15), {"upload": str(file_id)})
+    monkeypatch.setattr(photos.r2, "configured", lambda: True)
+
+    async def sign(key: str, _seconds: int) -> str:
+        return f"https://r2/{key}"
+
+    monkeypatch.setattr(photos.r2, "presigned_get", sign)
+
+    by_question = await responses.answers_by_question(s, _actor(), form)
+    review = await responses.review(s, _actor(), form)
+
+    link = f"https://r2/tasks/{task}/a.jpg"
+    assert [a.image_url for a in by_question[0].answers] == [link]
+    field = review[0].fields[0]
+    assert (field.input_type, field.value, field.image_url) == ("IMAGE", str(file_id), link)
+    assert field.editable is False  # a photo is not corrected by typing

@@ -9,10 +9,11 @@ from datetime import date
 from typing import Annotated, Any
 from uuid import UUID
 
-from fastapi import APIRouter, Query, Response, status
+from fastapi import APIRouter, File, Query, Response, UploadFile, status
 
 from src.auth.dependencies import CurrentActor, SessionDep
-from src.tasks import answers, autofill, service
+from src.photos import MAX_IMAGE_BYTES
+from src.tasks import answers, autofill, photos, service
 from src.tasks.schemas import (
     AnswerIn,
     AnswerSavedOut,
@@ -20,6 +21,7 @@ from src.tasks.schemas import (
     ResponseOut,
     TaskFormOut,
     TaskOut,
+    TaskPhotoOut,
 )
 
 router = APIRouter(prefix="/api/v1/tasks", tags=["tasks"])
@@ -87,3 +89,20 @@ async def edit(
     task_id: UUID, response_id: UUID, body: AnswerIn, actor: CurrentActor, session: SessionDep
 ) -> AnswerSavedOut:
     return await answers.edit(session, actor, task_id, body.answer, response_id)
+
+
+@router.post(
+    "/{task_id}/photos",
+    status_code=status.HTTP_201_CREATED,
+    summary="Upload a photo for my answer (JPG/PNG/WEBP, 5 MB); put its fileId in the answer",
+)
+async def upload_photo(
+    task_id: UUID,
+    image: Annotated[UploadFile, File(description="The photo, as multipart field 'image'")],
+    actor: CurrentActor,
+    session: SessionDep,
+) -> TaskPhotoOut:
+    # One byte past the limit is enough to refuse it, so a huge upload is
+    # never read into memory whole.
+    data = await image.read(MAX_IMAGE_BYTES + 1)
+    return await photos.upload(session, actor, task_id, filename=image.filename or "", data=data)
