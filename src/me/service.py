@@ -15,10 +15,11 @@ from src import db
 from src.actor import Actor, require
 from src.auth import attempts
 from src.auth.service import EMAIL_TAKEN, clean_email, issue_session
-from src.config import settings
 from src.database import Session, transaction
 from src.exceptions import Conflict, Forbidden, NotFound, Unauthorized
 from src.me.schemas import MeOut, Profiles, RoleAddedOut
+from src.system_log import events
+from src.system_log.service import RESEARCHER_CODE
 
 Getter = Callable[[Session, UUID], Awaitable[dict[str, Any] | None]]
 Writer = Callable[[Session, UUID, dict[str, Any]], Awaitable[bool]]
@@ -55,7 +56,7 @@ PROFILES: dict[str, _ProfileStore] = {
 }
 
 # Roles anyone may add to themselves by filling in that role's profile.
-# researcher additionally needs RESEARCHER_SIGNUP_CODE; admin is never
+# researcher additionally needs the code in system.config; admin is never
 # self-service (granted in src/admin/).
 SELF_SERVICE_ROLES = frozenset({"farmer", "hub_collector", "processor"})
 
@@ -119,7 +120,7 @@ async def add_role(
         # (docs-and-plan#359), checked before the code so a right guess past
         # the limit is refused too.
         await attempts.check(session, attempts.RESEARCHER_CODE, str(user_id))
-        expected = settings.RESEARCHER_SIGNUP_CODE
+        expected = str(await db.system.config_value(session, RESEARCHER_CODE) or "")
         if not expected or not hmac.compare_digest((signup_code or "").encode(), expected.encode()):
             await attempts.record(session, attempts.RESEARCHER_CODE, str(user_id))
             raise Forbidden("รหัสลงทะเบียนนักวิจัยไม่ถูกต้อง")
@@ -142,6 +143,9 @@ async def add_role(
         if user is None:
             raise Unauthorized("Account no longer exists")
         pair = await issue_session(session, user)
+    events.record("role_added", category="account", user_id=user_id, props={"role": role})
+    # The app sends the sign-up attempt's id only while someone is signing up.
+    events.complete_flow("register", user_id=user_id, props={"role": role})
     return RoleAddedOut(**pair.model_dump())
 
 

@@ -10,6 +10,7 @@ from src.auth.service import create_account
 from src.clock import utc_now_naive
 from src.database import Session, transaction
 from src.exceptions import Conflict, Forbidden, Invalid, NotFound
+from src.system_log import events
 
 # Roles that carry a full profile (farmer, hub_collector, processor) are added
 # by the person themselves, because only they can fill the profile in.
@@ -60,6 +61,12 @@ async def reset_password(session: Session, actor: Actor, login: str) -> tuple[st
         await db.auth.set_temporary_password(session, user.user_id, password_hash)
         await db.auth.revoke_all_refresh_tokens(session, user.user_id)
         await db.auth.use_up_reset_codes(session, user.user_id, utc_now_naive())
+    events.record(
+        "admin_password_reset",
+        category="account",
+        user_id=user.user_id,
+        props={"by": str(actor.user_id) if actor.user_id else None},
+    )
     return user.username, password
 
 

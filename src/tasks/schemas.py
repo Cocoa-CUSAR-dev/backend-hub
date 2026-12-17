@@ -78,6 +78,15 @@ class AnswerSavedOut(BaseModel):
     response_id: UUID
 
 
+class TaskPhotoOut(BaseModel):
+    """A photo just uploaded for an answer: put `file_id` in the answer as the
+    photo question's value. `image_url` shows it (a short-lived link); None
+    if it could not be signed."""
+
+    file_id: UUID
+    image_url: str | None
+
+
 class AutofillOut(BaseModel):
     """The prefill offered for a new answer: the caller's last answer of this
     form type, already sanitized, and when it was given."""

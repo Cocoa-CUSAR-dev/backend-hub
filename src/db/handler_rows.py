@@ -10,6 +10,7 @@ parameters.
 
 import json
 import re
+from collections.abc import Sequence
 from typing import Any
 
 from sqlalchemy import text
@@ -49,6 +50,24 @@ async def column_types(session: AsyncSession, table: str) -> dict[str, str]:
     return {row.name: row.type for row in result}
 
 
+async def primary_key(session: AsyncSession, table: str) -> list[str]:
+    """The primary key columns of one "schema.table", in column order; empty
+    if it has none (or does not exist)."""
+    result = await session.execute(
+        text(
+            """
+            SELECT a.attname AS name
+            FROM pg_index i
+            JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY (i.indkey)
+            WHERE i.indrelid = to_regclass(:table) AND i.indisprimary
+            ORDER BY a.attnum
+            """
+        ),
+        {"table": _qualified(table)},
+    )
+    return [row.name for row in result]
+
+
 def _as_text(value: Any) -> str | None:
     """Answers arrive as JSON values; each is sent as text and cast by
     Postgres to the column's own type, as Go's untyped INSERT relied on."""
@@ -61,22 +80,34 @@ def _as_text(value: Any) -> str | None:
     return str(value)
 
 
-async def insert_row(
-    session: AsyncSession, table: str, values: dict[str, Any], types: dict[str, str]
-) -> None:
-    """INSERT one row into a handler table. `types` comes from column_types:
-    every key of `values` must be one of its columns."""
-    columns = list(values)
-    names = ", ".join(_quoted(column) for column in columns)
+def _cast(i: int, column: str, types: dict[str, str]) -> str:
     # Each value goes in as text, then Postgres casts it to the column's type
     # (asyncpg would otherwise expect a matching Python type per column). The
     # types come from the catalog, never from the caller's input.
-    params = ", ".join(
-        f"CAST(CAST(:p{i} AS text) AS {types[column]})" for i, column in enumerate(columns)
-    )
+    return f"CAST(CAST(:p{i} AS text) AS {types[column]})"
+
+
+async def insert_row(
+    session: AsyncSession,
+    table: str,
+    values: dict[str, Any],
+    types: dict[str, str],
+    key: Sequence[str] = (),
+) -> dict[str, str] | None:
+    """INSERT one row into a handler table. `types` comes from column_types:
+    every key of `values` must be one of its columns. Returns the new row's
+    `key` columns (column -> value as text), or None when `key` is empty."""
+    columns = list(values)
+    names = ", ".join(_quoted(column) for column in columns)
+    params = ", ".join(_cast(i, column, types) for i, column in enumerate(columns))
+    returning = ""
+    if key:
+        # Names passed _quoted, so they are safe as string literals too.
+        pairs = ", ".join(f"'{name}', {_quoted(name)}::text" for name in key)
+        returning = f" RETURNING jsonb_build_object({pairs}) AS key"
     try:
-        await session.execute(
-            text(f"INSERT INTO {_qualified(table)} ({names}) VALUES ({params})"),
+        result = await session.execute(
+            text(f"INSERT INTO {_qualified(table)} ({names}) VALUES ({params}){returning}"),
             {f"p{i}": _as_text(values[column]) for i, column in enumerate(columns)},
         )
     except DBAPIError as exc:
@@ -84,6 +115,41 @@ async def insert_row(
         if rejected is None:
             raise
         raise rejected from exc
+    if not key:
+        return None
+    found = result.scalar()
+    return dict(found) if isinstance(found, dict) else None
+
+
+async def update_row(
+    session: AsyncSession,
+    table: str,
+    key: dict[str, str],
+    values: dict[str, Any],
+    types: dict[str, str],
+) -> bool:
+    """UPDATE the handler-table row whose `key` columns equal these values
+    (compared as text), setting `values` as insert_row would. False if no
+    such row is left (or `key` or `values` is empty)."""
+    if not key or not values:
+        return False
+    columns = list(values)
+    sets = ", ".join(
+        f"{_quoted(column)} = {_cast(i, column, types)}" for i, column in enumerate(columns)
+    )
+    where = " AND ".join(f"{_quoted(name)}::text = :k{i}" for i, name in enumerate(key))
+    params: dict[str, Any] = {f"p{i}": _as_text(values[column]) for i, column in enumerate(columns)}
+    params.update({f"k{i}": str(value) for i, value in enumerate(key.values())})
+    try:
+        result = await session.execute(
+            text(f"UPDATE {_qualified(table)} SET {sets} WHERE {where}"), params
+        )
+    except DBAPIError as exc:
+        rejected = _rejected(exc)
+        if rejected is None:
+            raise
+        raise rejected from exc
+    return bool(getattr(result, "rowcount", 0))
 
 
 # Postgres' FK violation detail: `Key (farm_id)=(...) is not present in table "farm".`

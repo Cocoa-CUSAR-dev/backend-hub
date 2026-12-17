@@ -4,20 +4,20 @@ from uuid import UUID
 
 from fastapi import APIRouter, BackgroundTasks, Depends
 
-from src import db
-from src.auth.service import load_actor
+from src import clock, db
+from src.auth.service import line_link_url, load_actor
 from src.chat import intent, reuse, service, text_parsing
+from src.chat.chat_form import load_chat_form
 from src.chat.constants import PAUSE_LABEL, ActiveSubstate
 from src.chat.intent import Intent
 from src.chat.ui import messages
-from src.chat.ui.flex_builders import build_diary_flex, build_quick_ack_flex
+from src.chat.ui.flex_builders import build_diary_flex, build_link_flex, build_quick_ack_flex
 from src.chat.ui.schemas import QuickReplyOption
 from src.config import settings
 from src.database import Session, async_session_maker
 from src.db.models import Conversation
 from src.diary import service as diary_service
 from src.exceptions import ConversationNotFound, Forbidden
-from src.forms.detail import load_chat_form
 from src.line import parent_picker, temp_task_picker
 from src.line.client import (
     Event,
@@ -41,7 +41,10 @@ from src.line.service import (
     reply_task_choices,
     reply_text,
 )
+from src.llm import client as llm_client
 from src.sso.client import mint_sso_token
+from src.system_log import events as system_events
+from src.system_log import line_join
 
 router = APIRouter(prefix="/line", tags=["line"])
 logger = logging.getLogger(__name__)
@@ -221,7 +224,7 @@ async def _confirm_and_reply(reply_token: str, line_user_id: str, conversation_i
         if conversation is None:
             await reply_text(reply_token, "ไม่พบบทสนทนานี้แล้ว")
             return
-        form = await load_chat_form(session, str(conversation.task_form_id))
+        form = await load_chat_form(session, str(conversation.task_form_id), conversation.user_id)
         reply = await service.confirm_conversation(
             session, conversation_id=conversation.conversation_id, form=form
         )
@@ -290,7 +293,7 @@ async def _edit_and_reply(reply_token: str, conversation_id: UUID) -> None:
         if blocked is not None:
             await reply_confirm_prompt(reply_token, blocked, conversation.conversation_id)
             return
-        form = await load_chat_form(session, str(conversation.task_form_id))
+        form = await load_chat_form(session, str(conversation.task_form_id), conversation.user_id)
         questions = await service.editable_questions(
             session, conversation_id=conversation.conversation_id, form=form
         )
@@ -335,7 +338,7 @@ async def _handle_confirmation_step_text(
         if conversation is None:
             await reply_text(event.reply_token, "ไม่พบบทสนทนานี้แล้ว")
             return
-        form = await load_chat_form(session, str(conversation.task_form_id))
+        form = await load_chat_form(session, str(conversation.task_form_id), conversation.user_id)
         reply = await service.confirmation_prompt(
             session, conversation_id=conversation_id, form=form
         )
@@ -346,6 +349,33 @@ async def _handle_confirmation_step_text(
     )
 
 
+async def _first_delivery(event: Event) -> bool:
+    """False when this event was already handled (docs-and-plan#371).
+
+    LINE redelivers an event it got no timely answer for, with the same
+    webhookEventId, possibly to another instance. Handled again, a text
+    answer was taken as the answer to the NEXT question. The id is recorded
+    before the event is handled, so a redelivery of an event that failed
+    halfway is skipped too: one lost message is better than one answer saved
+    for the wrong question, and the farmer sees no reply and sends it again.
+    """
+    webhook_event_id = getattr(event, "webhook_event_id", None)
+    if not webhook_event_id:
+        return True
+    try:
+        async with async_session_maker() as session:
+            first = await db.chat.claim_webhook_event(
+                session, webhook_event_id, clock.utc_now_naive()
+            )
+            await session.commit()
+    except Exception:
+        # A safety net, not a gate: without the record (database V40 not
+        # applied yet, a database hiccup) the event is still handled.
+        logger.exception("could not record LINE webhook event; handling it anyway")
+        return True
+    return first
+
+
 async def _handle_event(event: Event) -> None:
     """Dispatches one parsed webhook event by type.
 
@@ -354,14 +384,20 @@ async def _handle_event(event: Event) -> None:
     routing each event type to the right place, not deciding what a farmer's
     answer means.
     """
-    if isinstance(event, MessageEvent):
-        await _handle_message(event)
-    elif isinstance(event, FollowEvent):
-        await _handle_follow(event)
-    elif isinstance(event, PostbackEvent):
-        await _handle_postback(event)
-    else:
-        logger.info("unhandled event type: %s", type(event).__name__)
+    # Runs after the webhook has answered LINE, so the chat's system-log
+    # events are written when this event is done (src/system_log/events.py).
+    async with system_events.collecting():
+        if not await _first_delivery(event):
+            logger.info("skipped a redelivered LINE event")
+            return
+        if isinstance(event, MessageEvent):
+            await _handle_message(event)
+        elif isinstance(event, FollowEvent):
+            await _handle_follow(event)
+        elif isinstance(event, PostbackEvent):
+            await _handle_postback(event)
+        else:
+            logger.info("unhandled event type: %s", type(event).__name__)
 
 
 async def _pending_tasks(
@@ -454,6 +490,23 @@ async def _reply_for_intent(
     await reply_text(reply_token, text, quick_reply=messages.START_QUICK_REPLY)
 
 
+async def _send_link_card(event: MessageEvent | PostbackEvent | FollowEvent, *, title: str) -> bool:
+    """The card to sign up or link by themselves; False when there is no page
+    to send them to (LINE_LINK_URL unset)."""
+    url = line_link_url(event.source.user_id)
+    if not url:
+        return False
+    card = build_link_flex(messages.LINK_TEXT, url, title=title)
+    await reply_flex(event.reply_token, messages.LINK_ALT_TEXT, card)
+    return True
+
+
+async def _reply_not_linked(event: MessageEvent | PostbackEvent) -> None:
+    await line_join.seen(event.source.user_id)
+    if not await _send_link_card(event, title=messages.LINK_TITLE):
+        await reply_text(event.reply_token, messages.NOT_LINKED)
+
+
 async def _handle_follow(event: FollowEvent) -> None:
     """A farmer just added the OA as a friend (US2-11 / docs-and-plan#185).
 
@@ -462,13 +515,15 @@ async def _handle_follow(event: FollowEvent) -> None:
     A reply is used rather than a push: the follow event carries a reply
     token, and replies don't spend the monthly push quota.
 
-    An unlinked farmer is pointed at a human on purpose. HOW a LINE account
-    gets linked is ADR 0002, still undecided -- inventing a procedure here
-    would be a promise this service can't keep.
+    An unlinked farmer gets the link page (LINE_LINK_URL) to sign up or link
+    by themselves, and is logged from here on (system_log/line_join.py).
+    Without that setting they are pointed at a human, as before.
     """
     user_id = await _resolve_user_id(event.source.user_id)
     if user_id is None:
-        await reply_text(event.reply_token, messages.WELCOME_NOT_LINKED)
+        await line_join.followed(event.source.user_id)
+        if not await _send_link_card(event, title=messages.LINK_TITLE_WELCOME):
+            await reply_text(event.reply_token, messages.WELCOME_NOT_LINKED)
         return
     await reply_text(
         event.reply_token,
@@ -487,7 +542,7 @@ async def _reply_unsupported_message_type(event: MessageEvent) -> None:
     """
     user_id = await _resolve_user_id(event.source.user_id)
     if user_id is None:
-        await reply_text(event.reply_token, messages.NOT_LINKED)
+        await _reply_not_linked(event)
         return
 
     async with async_session_maker() as session:
@@ -521,7 +576,7 @@ async def _handle_location_message(event: MessageEvent, message: LocationMessage
 
     user_id = await _resolve_user_id(event.source.user_id)
     if user_id is None:
-        await reply_text(event.reply_token, messages.NOT_LINKED)
+        await _reply_not_linked(event)
         return
 
     async with async_session_maker() as session:
@@ -532,7 +587,7 @@ async def _handle_location_message(event: MessageEvent, message: LocationMessage
             )
             return
 
-        form = await load_chat_form(session, str(conversation.task_form_id))
+        form = await load_chat_form(session, str(conversation.task_form_id), conversation.user_id)
         try:
             reply = await service.handle_location(
                 session,
@@ -558,7 +613,7 @@ async def _handle_message(event: MessageEvent) -> None:
     if isinstance(message, TextMessageContent):
         user_id = await _resolve_user_id(event.source.user_id)
         if user_id is None:
-            await reply_text(event.reply_token, messages.NOT_LINKED)
+            await _reply_not_linked(event)
             return
 
         async with async_session_maker() as session:
@@ -613,7 +668,9 @@ async def _handle_message(event: MessageEvent) -> None:
                 )
                 return
 
-            form = await load_chat_form(session, str(conversation.task_form_id))
+            form = await load_chat_form(
+                session, str(conversation.task_form_id), conversation.user_id
+            )
             try:
                 reply = await service.handle_answer(
                     session,
@@ -651,7 +708,7 @@ async def _handle_postback(event: PostbackEvent) -> None:
         task_id, task_form_id, handler = args
         user_id = await _resolve_user_id(event.source.user_id)
         if user_id is None:
-            await reply_text(event.reply_token, messages.NOT_LINKED)
+            await _reply_not_linked(event)
             return
 
         async with async_session_maker() as session:
@@ -664,12 +721,12 @@ async def _handle_postback(event: PostbackEvent) -> None:
                 session, user_id=user_id, task_id=UUID(task_id)
             )
             if existing is not None:
-                form = await load_chat_form(session, str(existing.task_form_id))
+                form = await load_chat_form(session, str(existing.task_form_id), existing.user_id)
                 reply = await service.resume_conversation(session, conversation=existing, form=form)
                 await _reply(event.reply_token, reply)
                 return
 
-            form = await load_chat_form(session, task_form_id)
+            form = await load_chat_form(session, task_form_id, user_id)
             parent_kind = await parent_picker.kind_for_handler(session, handler)
             parent_choices = None
             if parent_kind is not None:
@@ -725,11 +782,11 @@ async def _handle_postback(event: PostbackEvent) -> None:
         decision, task_id, task_form_id, handler = args
         user_id = await _resolve_user_id(event.source.user_id)
         if user_id is None:
-            await reply_text(event.reply_token, messages.NOT_LINKED)
+            await _reply_not_linked(event)
             return
 
         async with async_session_maker() as session:
-            form = await load_chat_form(session, task_form_id)
+            form = await load_chat_form(session, task_form_id, user_id)
             # Same double-tap/race guard as the "start" branch above --
             # this offer can only have been sent for a task with no
             # resumable conversation at the time, but time has passed
@@ -739,7 +796,9 @@ async def _handle_postback(event: PostbackEvent) -> None:
                 session, user_id=user_id, task_id=UUID(task_id)
             )
             if existing is not None:
-                resume_form = await load_chat_form(session, str(existing.task_form_id))
+                resume_form = await load_chat_form(
+                    session, str(existing.task_form_id), existing.user_id
+                )
                 reply = await service.resume_conversation(
                     session, conversation=existing, form=resume_form
                 )
@@ -789,7 +848,9 @@ async def _handle_postback(event: PostbackEvent) -> None:
             if conversation is None:
                 await reply_text(event.reply_token, "ไม่พบบทสนทนานี้แล้ว")
                 return
-            form = await load_chat_form(session, str(conversation.task_form_id))
+            form = await load_chat_form(
+                session, str(conversation.task_form_id), conversation.user_id
+            )
             try:
                 reply = await service.start_next_submission(
                     session, conversation_id=conversation.conversation_id, form=form
@@ -824,7 +885,9 @@ async def _handle_postback(event: PostbackEvent) -> None:
             if conversation is None:
                 await reply_text(event.reply_token, "ไม่พบบทสนทนานี้แล้ว")
                 return
-            form = await load_chat_form(session, str(conversation.task_form_id))
+            form = await load_chat_form(
+                session, str(conversation.task_form_id), conversation.user_id
+            )
             try:
                 if action == "multi_toggle":
                     reply = await service.toggle_choice(
@@ -855,7 +918,9 @@ async def _handle_postback(event: PostbackEvent) -> None:
             if conversation is None:
                 await reply_text(event.reply_token, "ไม่พบบทสนทนานี้แล้ว")
                 return
-            form = await load_chat_form(session, str(conversation.task_form_id))
+            form = await load_chat_form(
+                session, str(conversation.task_form_id), conversation.user_id
+            )
             try:
                 reply = await service.begin_edit(
                     session,
@@ -889,6 +954,9 @@ async def webhook(
     FastAPI BackgroundTasks half of ADR 0003's async model.
     """
 
+    # The chat may need the LLM in a moment: start importing litellm now, in
+    # a thread, rather than when the first message reaches it (#370).
+    llm_client.preload()
     for event in events:
         background_tasks.add_task(_handle_event, event)
     return {"status": "ok"}

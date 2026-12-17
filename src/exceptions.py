@@ -113,6 +113,12 @@ class LineAccountNotLinked(Forbidden):
 
     detail = "บัญชี LINE นี้ยังไม่ได้เชื่อมกับบัญชีในระบบ"
 
+    def __init__(self, detail: str | None = None, visitor_id: str | None = None) -> None:
+        super().__init__(detail)
+        # System log: what the app sends with its sign-up events, so they
+        # join up with the person who added the bot.
+        self.visitor_id = visitor_id
+
 
 class InvalidResetCode(AppError):
     """The forgot-password code is wrong, expired or already used. One message
@@ -221,6 +227,8 @@ def _body(exc: AppError) -> dict[str, Any]:
     body: dict[str, Any] = {"detail": exc.detail}
     if isinstance(exc, Invalid) and exc.fields:
         body["fields"] = exc.fields
+    if isinstance(exc, LineAccountNotLinked) and exc.visitor_id:
+        body["visitor_id"] = exc.visitor_id
     return body
 
 

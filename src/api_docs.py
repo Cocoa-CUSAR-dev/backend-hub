@@ -78,6 +78,12 @@ TAGS: list[dict[str, Any]] = [
         "farms, plots, hubs, harvests, stations and batches.",
     },
     {"name": "line", "description": "LINE webhook: every chat event from the LINE OA."},
+    {
+        "name": "system-log",
+        "description": "How people use the apps: the apps send events here in batches; "
+        "researchers read the live and analysis views; admins switch flows on and off. "
+        "Nothing is recorded until a flow is switched on.",
+    },
     {"name": "liff", "description": "Endpoints the LIFF pages call from inside LINE."},
     {
         "name": "notifications",

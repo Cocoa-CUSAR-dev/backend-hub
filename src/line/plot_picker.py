@@ -29,6 +29,8 @@ from src.database import Session
 # Fields whose choices are scoped to the farmer's own rows (US2-13). Kotlin
 # sends both as global lists (ref.farm_constant / ref.plot_constant).
 FARMER_SCOPED_FIELDS = frozenset({"farm_id", "plot_id"})
+# Roles that record work on other people's farms: not scoped.
+ANY_FARM_ROLES = frozenset({"hub_collector", "processor"})
 
 # A Flex bubble stays readable at roughly a dozen buttons, and the carousel
 # the builder falls back to is capped at 12 bubbles by LINE itself. This cap
@@ -91,13 +93,21 @@ async def farmer_owned_ids(session: Session, user_id: UUID, field_name: str) -> 
     """The ids of `field_name`'s choices this farmer may pick: the farms
     they're linked to, or those farms' plots.
 
-    None means "don't narrow": PLOT_SCOPE_MODE=all, or a field this scoping
-    doesn't apply to. An empty set is a real answer -- a farmer linked to no
+    None means "don't narrow": PLOT_SCOPE_MODE=all, a field this scoping
+    doesn't apply to, or a user who is not only a farmer. An empty set is a
+    real answer -- a farmer linked to no
     farm is offered none, rather than everyone's (US2-13; until now only the
     multi-choice plot picker above was scoped, and every ordinary farm/plot
     question showed every farm and plot in the system).
     """
     if settings.PLOT_SCOPE_MODE != "farmer" or field_name not in FARMER_SCOPED_FIELDS:
+        return None
+    # Hub collectors and processors record work on other people's farms, so
+    # every farm is theirs to pick, as in the app (tasks.answers._farm_owner).
+    # Scoping them to farms they own left a collector's farm question with no
+    # choice at all (E2E H-L3-1).
+    roles, _ = await db.auth.roles_and_permissions(session, user_id)
+    if "farmer" not in roles or roles & ANY_FARM_ROLES:
         return None
     if field_name == "farm_id":
         ids = await db.agriculture.farm_ids_of_farmer(session, user_id)

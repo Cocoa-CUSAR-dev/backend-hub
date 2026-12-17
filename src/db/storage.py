@@ -8,6 +8,7 @@ All SQL for these tables lives in this file and nowhere else (CONVENTIONS.md §2
 Other code calls the functions here.
 """
 
+from dataclasses import dataclass
 from datetime import datetime
 from uuid import UUID
 
@@ -61,10 +62,11 @@ async def insert_file(
     checksum: str,
     uploaded_by: UUID,
     created_at: datetime,
-) -> None:
-    """Record one object stored in R2. `table_name` + `ref_id` say which row
-    it belongs to, `code` what it is for (e.g. "farm_image")."""
-    await session.execute(
+) -> UUID:
+    """Record one object stored in R2 and return its file_id. `table_name` +
+    `ref_id` say which row it belongs to, `code` what it is for (e.g.
+    "farm_image")."""
+    result = await session.execute(
         text(
             """
             INSERT INTO storage.file (
@@ -76,6 +78,7 @@ async def insert_file(
                 :mime_type, :file_size, :storage_path, 'r2', :checksum,
                 FALSE, 'active', :uploaded_by, :created_at
             )
+            RETURNING file_id
             """
         ),
         {
@@ -93,6 +96,7 @@ async def insert_file(
             "created_at": created_at,
         },
     )
+    return UUID(str(result.scalar_one()))
 
 
 async def latest_file_paths(
@@ -114,3 +118,31 @@ async def latest_file_paths(
         {"table_name": table_name, "code": code, "ref_ids": ref_ids},
     )
     return {row.ref_id: row.storage_path for row in result}
+
+
+@dataclass(frozen=True)
+class StoredFile:
+    file_id: UUID
+    table_name: str | None
+    ref_id: UUID
+    code: str | None
+    storage_path: str | None
+    uploaded_by: UUID
+    status: str | None
+
+
+async def files_by_ids(session: AsyncSession, file_ids: list[UUID]) -> dict[UUID, StoredFile]:
+    """The storage.file rows with these ids, by id; unknown ids are left out."""
+    if not file_ids:
+        return {}
+    result = await session.execute(
+        text(
+            """
+            SELECT file_id, table_name, ref_id, code, storage_path, uploaded_by, status
+            FROM storage.file
+            WHERE file_id = ANY(:file_ids)
+            """
+        ),
+        {"file_ids": file_ids},
+    )
+    return {row.file_id: StoredFile(**row._mapping) for row in result}

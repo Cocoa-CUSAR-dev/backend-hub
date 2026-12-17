@@ -23,9 +23,21 @@ async def check_and_send_reminders() -> None:
     """Runs every 15 minutes (see scheduler.py). Idempotency is the persisted
     notify.reminder_log table, never in-memory state -- ADR 0006. Safe to run
     late, or twice: a user already logged for a task today is skipped.
+
+    Two runs must not overlap, though (docs-and-plan#372): the log is written
+    after the multicast, so a second run that starts while the first is still
+    sending finds nobody logged and sends everything again. The load test
+    sent 600 messages instead of 300 that way. A run holds a database lock
+    for its whole length, on a connection of its own (the run commits its
+    work as it goes, and a commit would release a lock held on that
+    session); a run that finds it taken leaves the work to the one holding it.
     """
-    async with async_session_maker() as session:
-        await _run_reminder_check(session, bangkok_now())
+    async with async_session_maker() as lock_session, lock_session.begin():
+        if not await db.notify.try_lock_reminder_run(lock_session):
+            logger.info("reminder check skipped: another run is still going")
+            return
+        async with async_session_maker() as session:
+            await _run_reminder_check(session, bangkok_now())
 
 
 async def _run_reminder_check(session: Session, now: datetime) -> None:

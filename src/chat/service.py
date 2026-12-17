@@ -46,6 +46,7 @@ from src.db.models import Conversation, ConversationAnswer
 from src.exceptions import AnswerInFlight, ConversationNotFound, HandlerNotSupported
 from src.forms.schemas import FormDetail
 from src.line import parent_picker, plot_picker
+from src.system_log import events
 from src.tasks.schemas import TaskSubmission
 
 logger = logging.getLogger(__name__)
@@ -271,8 +272,10 @@ def _choices_for(q: dict[str, Any], is_mandatory: bool) -> tuple[list[Choice], b
 # below and handle_location); the stored value is already in the
 # [{"lat", "lng"}] shape Go's isValidGeodata accepts.
 #
-# "upload" is a VARCHAR field_name convention (see form.question seed data)
-# for photo attachments, which still have nowhere to go from the chat.
+# Photo questions (input_type IMAGE since database V47, docs-and-plan#391)
+# are not in the set below: the chat has no photo flow yet, so they are
+# skipped, as before. The app uploads them (src/tasks/photos.py). Older
+# rows may still hold a VARCHAR field named "upload"; that is skipped too.
 # Filtered out at the form level (not just skipped when picking the next
 # question) so unsupported types never show up in the guided flow OR the
 # confirmation summary.
@@ -486,6 +489,34 @@ def _advance_to(conversation: Conversation, question_id: UUID | None) -> None:
     """
     conversation.current_question_id = question_id
     conversation.current_page = 0
+
+
+def _log(
+    conversation: Conversation,
+    event: str,
+    *,
+    step: str | None = None,
+    severity: str = "info",
+    props: dict[str, Any] | None = None,
+) -> None:
+    """A fill_form event for this chat. The conversation id is the attempt
+    id, as X-Flow-Id is in the apps (tracking-plan.md §3)."""
+    events.record(
+        event,
+        category="flow",
+        user_id=conversation.user_id,
+        flow="fill_form",
+        flow_id=conversation.conversation_id,
+        step=step,
+        form_id=conversation.task_form_id,
+        channel="line",
+        severity=severity,
+        props=props,
+    )
+
+
+def _step(question: Question) -> str:
+    return f"question:{question.field_name}"
 
 
 def _question_text(question: Question, indicator: str = "") -> str:
@@ -760,6 +791,7 @@ async def _ask_question(
     question = await _scope_question(
         session, conversation=conversation, question=question, form=form
     )
+    _log(conversation, "step_entered", step=_step(question))
     options = await multi_choice_options_for(
         session, conversation=conversation, question=question, form=form
     )
@@ -1122,6 +1154,7 @@ async def start_conversation(
         session.add(conversation)
         await session.commit()
         await session.refresh(conversation)
+        _log(conversation, "flow_started")
         return ConversationReply(
             conversation_id=conversation.conversation_id,
             substate=ActiveSubstate.GUIDED_ASKING_FIXED_QUESTION,
@@ -1142,6 +1175,7 @@ async def start_conversation(
     session.add(conversation)
     await session.commit()
     await session.refresh(conversation)
+    _log(conversation, "flow_started")
 
     if first_question is None:
         # No mandatory questions on this form -- nothing to ask, straight to
@@ -1189,6 +1223,7 @@ async def start_conversation_with_autofill(
     session.add(conversation)
     await session.commit()
     await session.refresh(conversation)
+    _log(conversation, "flow_started")
 
     questions = questions_from_form(form)
     answer_rows = reuse.build_answer_rows(conversation.conversation_id, sanitized_answer, questions)
@@ -1588,6 +1623,13 @@ async def handle_answer(
 
         error = validate_answer(rule, text_for_validation)
         if error is not None:
+            _log(
+                conversation,
+                "validation_failed",
+                step=_step(current_question),
+                severity="warn",
+                props={"rule": (rule or {}).get("type"), "length": len(text_for_validation or "")},
+            )
             return _reply_for_question(
                 conversation_id, current_question, page=conversation.current_page, error=error
             )
@@ -1800,8 +1842,9 @@ async def _submit_per_choice(
     only in `field_name`. Returns None when every row made it, or the reply
     to send when it stopped partway.
 
-    The whole design rests on `submitted`: each choice is appended to it and
-    COMMITTED the moment Go accepts that row, so a retry re-sends only what is
+    The whole design rests on `submitted`: each choice is appended to it in
+    the same transaction as its row, and confirm_conversation commits both
+    (after the last row, or when one fails), so a retry re-sends only what is
     genuinely missing. Without it, a farmer whose 3rd row failed would, on
     tapping ยืนยัน again, write rows 1 and 2 a second time -- and Go cannot
     protect them, because SubmitTaskForUser deliberately allows repeat
@@ -1809,7 +1852,7 @@ async def _submit_per_choice(
     dissectAnswer has no idempotency guard. Duplicated farm records are worse
     than a failed save: nobody notices them.
 
-    Sequential, not gathered: per-row commit ordering is the point, and a
+    Sequential, not gathered: one connection, per-row ordering, and a
     handful of rows inside one webhook request is well within the reply
     window. HandlerNotSupported is deliberately re-raised -- it is a
     permanent "this form isn't built yet", it fails on the first row before
@@ -1831,7 +1874,9 @@ async def _submit_per_choice(
                     user_id=str(conversation.user_id),
                     task_id=str(conversation.task_id),
                     answer={**base_payload, field_name: choice_id},
-                )
+                ),
+                session=session,
+                flow_id=conversation.conversation_id,
             )
         except HandlerNotSupported:
             # Permanent and identical for every row -- let
@@ -1871,19 +1916,13 @@ async def _submit_per_choice(
             )
 
         submitted = [*submitted, choice_id]
-        # Saved per row, not once at the end: a crash or a Vercel timeout
-        # must never lose the record of what already reached Go.
-        #
-        # But NOT by committing `session`: confirm_conversation holds a
-        # FOR UPDATE lock on the conversation for this whole fan-out, and a
-        # COMMIT releases it. Committing here let a second ยืนยัน take the
-        # lock after the first plot, read submitted=[plot 1] with the status
-        # still ACTIVE, and send plots 2 and 3 alongside this request (caught
-        # by test_two_simultaneous_confirms_write_each_plot_once). So the
-        # record is written through its own short session instead -- a
-        # different table from the locked row, so it never waits on it --
-        # and the lock stays held until confirm_conversation's final commit.
-        await db.chat.record_submitted(row, submitted)
+        # Recorded per row, in the same transaction as the row itself, so a
+        # failure further on keeps exactly what was saved and a retry sends
+        # only the rest (confirm_conversation commits both). Never committed
+        # here: that would release confirm_conversation's lock mid-fan-out
+        # and let a second ยืนยัน send the remaining plots again (caught by
+        # test_two_simultaneous_confirms_write_each_plot_once).
+        await db.chat.record_submitted(row, submitted, session=session)
 
     return None
 
@@ -1982,6 +2021,9 @@ async def confirm_conversation(
                 base_payload=answer_payload,
             )
             if partial is not None:
+                # Keep the plots that did save, and the record of them; the
+                # conversation stays awaiting confirmation for the retry.
+                await session.commit()
                 return partial
         else:
             await submit_task(
@@ -1989,7 +2031,9 @@ async def confirm_conversation(
                     user_id=str(conversation.user_id),
                     task_id=str(conversation.task_id),
                     answer=answer_payload,
-                )
+                ),
+                session=session,
+                flow_id=conversation.conversation_id,
             )
     except HandlerNotSupported:
         # A permanent failure, not a transient one -- Go is correctly saying
@@ -2167,6 +2211,7 @@ async def start_next_submission(
         )
     await session.commit()
     await session.refresh(conversation)
+    _log(conversation, "flow_started")
 
     if first_question is None:
         return ConversationReply(
@@ -2195,6 +2240,7 @@ async def cancel_conversation(session: Session, *, conversation_id: UUID) -> Con
     conversation.status = ConversationStatus.CANCELLED
     _advance_to(conversation, None)
     await session.commit()
+    _log(conversation, "flow_abandoned", props={"reason": "cancelled"})
 
     return ConversationReply(
         conversation_id=conversation_id,

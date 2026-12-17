@@ -2,6 +2,7 @@
 # first-party imports (router setup, Pydantic/SQLAlchemy construction, etc.
 # -- anything that could fail at import time), which is why they follow a
 # non-import statement instead of being grouped at the very top.
+import logging
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 
@@ -58,6 +59,7 @@ from src.exceptions import register_exception_handlers
 from src.forms.router import router as forms_router
 from src.jobs.router import router as internal_router
 from src.jobs.scheduler import configure_jobs, scheduler
+from src.line import client as line_client
 from src.logging_config import configure_logging
 from src.me.router import router as me_router
 from src.notifications.router import router as notifications_router
@@ -65,6 +67,8 @@ from src.processing.router import router as processing_router
 from src.ref.router import router as ref_router
 from src.reports.router import router as reports_router
 from src.request_id import request_id_middleware
+from src.system_log.events import AppLogHandler, system_log_middleware
+from src.system_log.router import router as system_log_router
 from src.tasks.router import router as tasks_router
 
 # X-2e: must run before the app is built, and before uvicorn serves its
@@ -72,6 +76,8 @@ from src.tasks.router import router as tasks_router
 # src/logging_config.py for why this has to happen after uvicorn's own
 # logging setup, which it does -- uvicorn imports this module).
 configure_logging()
+# Warnings and errors also become system.app_log rows (src/system_log/events.py).
+logging.getLogger().addHandler(AppLogHandler())
 
 if not settings.ENVIRONMENT.is_deployed:
     from src.chat.dev_router import router as conversation_test_router
@@ -96,6 +102,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     yield
     if not _IS_SERVERLESS:
         scheduler.shutdown()
+    await line_client.close()
 
 
 app = FastAPI(
@@ -121,6 +128,10 @@ app.add_middleware(
 # middleware in reverse registration order) -- the request ID needs to be
 # set before CORS or anything else in the stack runs.
 app.add_middleware(BaseHTTPMiddleware, dispatch=request_id_middleware)
+# Outside even the request ID, so what request_id_middleware logs about an
+# unhandled error is still collected, and the collected events are written
+# after the response has gone (src/system_log/events.py).
+app.add_middleware(BaseHTTPMiddleware, dispatch=system_log_middleware)
 
 
 register_exception_handlers(app)
@@ -147,6 +158,7 @@ app.include_router(line_router)
 app.include_router(liff_tasks_router)
 app.include_router(notifications_router)
 app.include_router(internal_router)
+app.include_router(system_log_router)
 
 if not settings.ENVIRONMENT.is_deployed:
     app.include_router(conversation_test_router)
