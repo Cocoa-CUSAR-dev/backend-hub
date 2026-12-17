@@ -1,6 +1,6 @@
 """Photos attached to a task answer (docs-and-plan#391).
 
-A task form's photo question has input_type IMAGE (database V42). The app
+A task form's photo question has input_type IMAGE (database V47). The app
 uploads the photo first, here, and puts the returned file_id in the answer
 as that question's value; submit then checks the id is a photo this person
 uploaded for this task. The photo itself is private in R2 and remembered in

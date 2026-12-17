@@ -32,6 +32,7 @@ from src.exceptions import Forbidden, Invalid, NotFound, Unavailable
 from src.photos import IMAGE_URL_SECONDS, TOO_BIG, WRONG_TYPE, image_type
 from src.photos import MAX_IMAGE_BYTES as MAX_IMAGE_BYTES  # the router reads it here
 from src.r2 import client as r2
+from src.system_log import events
 
 logger = logging.getLogger(__name__)
 
@@ -243,6 +244,13 @@ async def upload_farm_image(
             uploaded_by=user_id,
             created_at=clock.utc_now_naive(),
         )
+    events.record(
+        "farm_image_uploaded",
+        category="farm",
+        user_id=user_id,
+        roles=actor.roles,
+        props={"bytes": len(data), "type": extension},
+    )
     try:
         image_url: str | None = await r2.presigned_get(key, IMAGE_URL_SECONDS)
     except Exception:

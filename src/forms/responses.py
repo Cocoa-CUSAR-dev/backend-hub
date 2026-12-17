@@ -12,8 +12,9 @@ from web-backend's FormResponseController and ResponseReviewController:
                        the answer and its audit row are written together
 
 `{id}` is a form id (docs-and-plan#271); answers are found through its task.
-Only the answer JSON changes on a correction: the handler-table row written
-from the same submission is not touched, as before.
+A correction also updates the handler-table row the submission wrote, when
+the submission recorded which row that was (answers from before
+docs-and-plan#381 did not).
 """
 
 from typing import Any
@@ -24,7 +25,13 @@ from src.actor import Actor, require
 from src.database import Session, transaction
 from src.db.forms import FormQuestion, TaskForm
 from src.db.tasks import TaskResponse
-from src.exceptions import Forbidden, FormNotFound, Invalid, ResponseNotFound
+from src.exceptions import (
+    AnswerRejectedByDatabase,
+    Forbidden,
+    FormNotFound,
+    Invalid,
+    ResponseNotFound,
+)
 from src.forms import coercion, detail
 from src.forms.schemas import (
     AnswerOut,
@@ -34,7 +41,8 @@ from src.forms.schemas import (
     ReviewFieldOut,
     SubmissionOut,
 )
-from src.tasks import photos
+from src.system_log import events
+from src.tasks import dissect, photos
 
 DEFAULT_PAGE_SIZE = 50
 MAX_PAGE_SIZE = 500
@@ -386,6 +394,29 @@ async def _orphaned_by(
     return orphaned
 
 
+async def _rewrite_row(
+    session: Session,
+    response_id: UUID,
+    values: dict[str, Any],
+    questions: list[FormQuestion],
+) -> None:
+    """Carry a correction into the handler-table row the answer wrote, if it
+    is known. A value the table refuses (a farm that is gone) is Invalid,
+    named by the question's label, and nothing of the correction is kept."""
+    row = await db.tasks.response_row(session, response_id)
+    if row is None:
+        return
+    fields = {q.field_name for q in questions if q.field_name}
+    try:
+        await dissect.rewrite(session, row.handler, row.row_pk, values, fields)
+    except AnswerRejectedByDatabase as error:
+        label = next((q.label for q in questions if q.field_name == error.column), None)
+        message = AnswerRejectedByDatabase.MESSAGES[error.reason]
+        if label:
+            message = f"'{label}' {message}"
+        raise Invalid(message, fields={"value": message}) from error
+
+
 async def correct(
     session: Session,
     actor: Actor,
@@ -431,6 +462,7 @@ async def correct(
         await db.tasks.set_answer(
             session, response_id, {**found.answer, field_name: new, **cleared}
         )
+        await _rewrite_row(session, response_id, {field_name: new, **cleared}, all_questions)
         now = clock.utc_now_naive()
         reason = body.reason if body.reason and body.reason.strip() else None
         await db.tasks.log_correction(
@@ -455,6 +487,18 @@ async def correct(
                 reason=f"cleared: {field_name} changed, and this no longer fits it",
                 corrected_at=now,
             )
+    # Field name only: old and new values live in response_correction_log.
+    events.record(
+        "answer_corrected",
+        category="research",
+        user_id=actor.user_id,
+        roles=actor.roles,
+        form_id=form_id,
+        props={"field": field_name, "cleared": len(orphaned), "reason_given": reason is not None},
+    )
+    events.complete_flow(
+        "review_correct", user_id=actor.user_id, roles=actor.roles, form_id=form_id
+    )
     sources = await _sources(session, form.task_id, [found], all_questions)
     labels: Labels = {}
     if coercion.is_choice(question.input_type):

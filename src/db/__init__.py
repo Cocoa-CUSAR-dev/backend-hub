@@ -21,6 +21,7 @@ from src.db import (
     reports,
     research,
     storage,
+    system,
     tasks,
 )
 
@@ -38,5 +39,6 @@ __all__ = [
     "reports",
     "research",
     "storage",
+    "system",
     "tasks",
 ]

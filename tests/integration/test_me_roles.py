@@ -128,10 +128,25 @@ async def test_existing_profile_row_without_the_role_is_kept(
     assert me["profiles"]["processor"]["phone_number"] == "0899999999"
 
 
+async def _set_code(session: AsyncSession, code: str) -> None:
+    await db.system.set_config(session, "signup.researcher_code", code, None)
+    await session.commit()
+
+
+async def test_no_code_set_means_no_researcher_sign_up(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    await _seed_roles(db_session)
+    await _set_code(db_session, "")
+    pair = await _new_account(client, "0811000021")
+    assert await _try_code(client, pair, "") == 403
+
+
 async def test_researcher_signs_up_with_the_code(
     client: AsyncClient, db_session: AsyncSession
 ) -> None:
     await _seed_roles(db_session)
+    await _set_code(db_session, "test-researcher-code")
     pair = await _new_account(client, "0811000006")
     body = {"first_name": "Ann", "last_name": "Lee", "organization": "CU"}
 
@@ -165,6 +180,7 @@ async def test_researcher_code_stops_after_five_wrong_tries(
     """docs-and-plan#359: the sixth try within the hour is refused, even with
     the right code, so the code can't be guessed by trying many."""
     await _seed_roles(db_session)
+    await _set_code(db_session, "test-researcher-code")
     pair = await _new_account(client, "0811000020")
 
     assert [await _try_code(client, pair, f"guess-{n}") for n in range(5)] == [403] * 5

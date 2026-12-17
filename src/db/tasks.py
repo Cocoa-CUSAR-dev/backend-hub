@@ -7,6 +7,7 @@ Owns:
     form.task_recurrence
     form.response
     form.response_correction_log
+    form.response_row
     form.diary_entry
 
 All SQL for these tables lives in this file and nowhere else (CONVENTIONS.md §2).
@@ -154,6 +155,14 @@ async def tasks_for_user(
         },
     )
     return [TaskRow(**row._mapping) for row in result]
+
+
+async def set_description(session: AsyncSession, task_id: UUID, description: str) -> None:
+    """The text the app and LINE show under the task's title."""
+    await session.execute(
+        text("UPDATE form.task SET description = :description WHERE task_id = :task_id"),
+        {"task_id": task_id, "description": description},
+    )
 
 
 async def task_window(session: AsyncSession, task_id: UUID) -> TaskWindow | None:
@@ -874,4 +883,46 @@ async def log_correction(
             "reason": reason,
             "corrected_at": corrected_at,
         },
+    )
+
+
+# ---- the handler-table row an answer wrote ------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class HandlerRowLink:
+    """Where an answer's handler-table row is: the handler it was written
+    through and that row's primary key (column -> value as text)."""
+
+    handler: str
+    row_pk: dict[str, str]
+
+
+async def record_response_row(
+    session: AsyncSession, response_id: UUID, handler: str, row_pk: dict[str, str]
+) -> None:
+    """Remember which handler-table row this answer wrote, so an edit or a
+    correction can update it (docs-and-plan#381)."""
+    await session.execute(
+        text(
+            "INSERT INTO form.response_row (response_id, handler, row_pk)"
+            " VALUES (:r, :handler, CAST(:row_pk AS jsonb))"
+        ),
+        {"r": response_id, "handler": handler, "row_pk": json.dumps(row_pk)},
+    )
+
+
+async def response_row(session: AsyncSession, response_id: UUID) -> HandlerRowLink | None:
+    """The handler-table row this answer wrote; None for an answer from
+    before form.response_row existed (or one whose table has no key)."""
+    found = (
+        await session.execute(
+            text("SELECT handler, row_pk FROM form.response_row WHERE response_id = :r"),
+            {"r": response_id},
+        )
+    ).first()
+    if found is None or not isinstance(found.row_pk, dict):
+        return None
+    return HandlerRowLink(
+        handler=found.handler, row_pk={k: str(v) for k, v in found.row_pk.items()}
     )

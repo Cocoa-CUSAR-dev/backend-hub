@@ -11,7 +11,7 @@ station, researchers). Go gated these routes on the processor role instead.
 from dataclasses import asdict
 from uuid import UUID, uuid4
 
-from src import clock, db, pagination
+from src import clock, db, pagination, registration
 from src.actor import Actor, require
 from src.database import Session, transaction
 from src.exceptions import Forbidden, Invalid
@@ -36,22 +36,39 @@ async def create_station(session: Session, actor: Actor, station: StationIn) -> 
         session, [station.hub_id]
     ):
         raise Invalid(fields={"hub_id": "ไม่พบศูนย์รวบรวมที่เลือก"})
+    found_date = registration.found_date(station.found_date)
     station_id = uuid4()
-    now = clock.utc_now_naive()
+    moment = clock.utc_now()
+    now = moment.replace(tzinfo=None)
     async with transaction(session):
         await db.processing.insert_station(
             session,
             station_id,
             processing_station_name=station.processing_station_name,
             hub_id=station.hub_id,
+            found_date=found_date,
             address_detail=station.address_detail,
             province_id=station.province_id,
             district_id=station.district_id,
             subdistrict_id=station.subdistrict_id,
+            zip_code=station.zip_code,
+            contact_name=station.contact_name,
+            phone_number=station.phone_number,
+            line=station.line,
+            facebook=station.facebook,
             created_at=now,
             updated_at=now,
         )
         await db.processing.link_processor_station(session, user_id, station_id)
+        if station.gis:
+            await db.storage.insert_geo(
+                session,
+                uploaded_by=user_id,
+                wkt=registration.wkt_point(station.gis[0]),
+                code=str(station_id),
+                source_type="processing_station",
+                created_at=moment,
+            )
     return StationCreatedOut(station_id=station_id)
 
 

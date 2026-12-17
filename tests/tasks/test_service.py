@@ -13,7 +13,8 @@ from src.actor import Actor
 from src.db.forms import TaskForm
 from src.db.tasks import ResponseRow, TaskRow
 from src.exceptions import Forbidden, NotFound
-from src.forms.schemas import FormOut
+from src.forms.schemas import ChoiceOut, FormOut, QuestionOut, SectionOut
+from src.line import plot_picker
 from src.tasks import service
 
 FARMER_PERMS = frozenset({"read:form:assigned", "read:response:own", "read:profile:own"})
@@ -218,10 +219,31 @@ async def test_get_form_returns_the_form_and_its_version(fake_db: dict[str, Asyn
     fake_db["form_of_task"].return_value = task_form
     fake_db["load_form"].return_value = form
 
-    out = await service.get_form(SESSION, _actor(), task_id)
+    actor = _actor()
+    out = await service.get_form(SESSION, actor, task_id)
 
     assert (out.form, out.version) == (form, 2)
-    fake_db["load_form"].assert_awaited_once_with(SESSION, task_form.form_id)
+    # Loaded for the caller: their own stations, hubs, batches and harvests only.
+    fake_db["load_form"].assert_awaited_once_with(SESSION, task_form.form_id, actor.user_id)
+
+
+async def test_a_researcher_reading_a_form_sees_every_choice(
+    fake_db: dict[str, AsyncMock],
+) -> None:
+    task_id = uuid4()
+    task_form = _task_form(task_id)
+    fake_db["form_of_task"].return_value = task_form
+    fake_db["load_form"].return_value = FormOut(
+        form_id=task_form.form_id,
+        title="F",
+        description=None,
+        is_multiple_submit=False,
+        sections=[],
+    )
+
+    await service.get_form(SESSION, _actor(FARMER_PERMS | {"read:form:all"}), task_id)
+
+    fake_db["load_form"].assert_awaited_once_with(SESSION, task_form.form_id, None)
 
 
 async def test_get_form_not_found_for_a_task_without_a_form(
@@ -272,6 +294,153 @@ async def test_get_form_forbidden_without_form_permission(fake_db: dict[str, Asy
     with pytest.raises(Forbidden):
         await service.get_form(SESSION, _actor(frozenset({"read:response:own"})), uuid4())
     fake_db["form_of_task"].assert_not_awaited()
+
+
+# --- get_form: farm/plot choices scoped to the farmer (docs-and-plan#392) ----------
+
+FARM_A, FARM_B = str(uuid4()), str(uuid4())
+PLOT_A, PLOT_B = str(uuid4()), str(uuid4())
+
+
+def _question(field: str, choices: list[ChoiceOut] | None, section_id: UUID) -> QuestionOut:
+    return QuestionOut(
+        question_id=uuid4(),
+        section_id=section_id,
+        label=field,
+        input_type="OPTION" if choices is not None else "VARCHAR",
+        description=None,
+        field_name=field,
+        default_value=None,
+        is_mandatory=False,
+        is_active=True,
+        carry_forward=False,
+        sort_order=0,
+        choices=choices,
+        validation_rule=None,
+    )
+
+
+def _activity_form() -> FormOut:
+    """Global farm/plot lists, as load_form returns them, plus a question
+    that must pass through untouched."""
+    section_id = uuid4()
+    return FormOut(
+        form_id=uuid4(),
+        title="Activity",
+        description=None,
+        is_multiple_submit=False,
+        sections=[
+            SectionOut(
+                section_id=section_id,
+                title=None,
+                description=None,
+                sort_order=0,
+                is_active=True,
+                questions=[
+                    _question(
+                        "farm_id",
+                        [ChoiceOut(id=FARM_A, name="A"), ChoiceOut(id=FARM_B, name="B")],
+                        section_id,
+                    ),
+                    _question(
+                        "plot_id",
+                        [
+                            ChoiceOut(id=PLOT_A, name="A1", parent_id=FARM_A),
+                            ChoiceOut(id=PLOT_B, name="B1", parent_id=FARM_B),
+                        ],
+                        section_id,
+                    ),
+                    _question(
+                        "farm_activity_type_id",
+                        [ChoiceOut(id="1", name="fertilize")],
+                        section_id,
+                    ),
+                    _question("description", None, section_id),
+                ],
+            )
+        ],
+    )
+
+
+@pytest.fixture
+def two_farmers(
+    fake_db: dict[str, AsyncMock], monkeypatch: pytest.MonkeyPatch
+) -> tuple[UUID, UUID]:
+    """Farmer A owns farm A / plot A, farmer B owns farm B / plot B."""
+    a, b = uuid4(), uuid4()
+    farms = {a: [UUID(FARM_A)], b: [UUID(FARM_B)]}
+    plots = {a: [UUID(PLOT_A)], b: [UUID(PLOT_B)]}
+    monkeypatch.setattr(
+        db.agriculture, "farm_ids_of_farmer", AsyncMock(side_effect=lambda _s, u: farms.get(u, []))
+    )
+    monkeypatch.setattr(
+        db.agriculture, "plot_ids_of_farmer", AsyncMock(side_effect=lambda _s, u: plots.get(u, []))
+    )
+    monkeypatch.setattr(plot_picker.settings, "PLOT_SCOPE_MODE", "farmer")
+    # Scoping asks for the user's roles first (hub collectors and processors
+    # see every farm), so these users are plain farmers.
+    monkeypatch.setattr(
+        db.auth,
+        "roles_and_permissions",
+        AsyncMock(return_value=(frozenset({"farmer"}), frozenset())),
+    )
+    task_id = uuid4()
+    fake_db["form_of_task"].return_value = _task_form(task_id)
+    fake_db["load_form"].side_effect = lambda *_: _activity_form()
+    return a, b
+
+
+def _choice_ids(out: Any, field: str) -> list[str]:
+    for question in out.form.sections[0].questions:
+        if question.field_name == field:
+            return [c.id for c in question.choices or []]
+    raise AssertionError(field)
+
+
+async def test_each_farmer_sees_only_their_own_farms_and_plots(
+    two_farmers: tuple[UUID, UUID],
+) -> None:
+    a, b = two_farmers
+
+    out_a = await service.get_form(SESSION, _actor(user_id=a), uuid4())
+    out_b = await service.get_form(SESSION, _actor(user_id=b), uuid4())
+
+    assert (_choice_ids(out_a, "farm_id"), _choice_ids(out_a, "plot_id")) == ([FARM_A], [PLOT_A])
+    assert (_choice_ids(out_b, "farm_id"), _choice_ids(out_b, "plot_id")) == ([FARM_B], [PLOT_B])
+
+
+async def test_scoping_leaves_other_questions_and_parent_ids_alone(
+    two_farmers: tuple[UUID, UUID],
+) -> None:
+    out = await service.get_form(SESSION, _actor(user_id=two_farmers[0]), uuid4())
+
+    assert _choice_ids(out, "farm_activity_type_id") == ["1"]
+    plot = out.form.sections[0].questions[1]
+    assert [c.parent_id for c in plot.choices or []] == [FARM_A]
+    assert out.form.sections[0].questions[3].choices is None
+
+
+async def test_a_farmer_with_no_farm_gets_no_farm_choices(two_farmers: tuple[UUID, UUID]) -> None:
+    out = await service.get_form(SESSION, _actor(), uuid4())
+
+    assert (_choice_ids(out, "farm_id"), _choice_ids(out, "plot_id")) == ([], [])
+
+
+async def test_researchers_keep_every_farm_and_plot(two_farmers: tuple[UUID, UUID]) -> None:
+    out = await service.get_form(SESSION, _actor(frozenset({"read:form:all"})), uuid4())
+
+    assert _choice_ids(out, "farm_id") == [FARM_A, FARM_B]
+    assert _choice_ids(out, "plot_id") == [PLOT_A, PLOT_B]
+
+
+async def test_plot_scope_mode_all_keeps_the_global_lists(
+    two_farmers: tuple[UUID, UUID], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(plot_picker.settings, "PLOT_SCOPE_MODE", "all")
+
+    out = await service.get_form(SESSION, _actor(user_id=two_farmers[0]), uuid4())
+
+    assert _choice_ids(out, "farm_id") == [FARM_A, FARM_B]
 
 
 # --- my_responses ----------------------------------------------------------------------
