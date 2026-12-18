@@ -1189,3 +1189,128 @@ FROM last_event l
 JOIN heard h ON h.user_id = l.user_id
 LEFT JOIN last_step s ON s.flow_id = l.flow_id
 LEFT JOIN system.user_test_group g ON g.user_id = l.user_id;
+
+-- The rest of the handler tables, read by the Excel export (src/db/reports.py
+-- EXPORT_TABLES). From V1__baseline.sql; farm_activity_id is a uuid since V8.
+
+ALTER TABLE agriculture.farm_activity
+    ADD COLUMN plot_id uuid,
+    ADD COLUMN description character varying;
+
+CREATE TABLE agriculture.farm_activity_chemical (
+    farm_activity_id uuid NOT NULL,
+    chem_bio_id uuid NOT NULL,
+    amount numeric(10,2),
+    CONSTRAINT pk_farm_activity_chemical PRIMARY KEY (farm_activity_id, chem_bio_id)
+);
+
+CREATE TABLE agriculture.farm_activity_fertilizer (
+    farm_activity_id uuid NOT NULL,
+    fertilizer_id uuid NOT NULL,
+    CONSTRAINT pk_farm_activity_fertilizer PRIMARY KEY (farm_activity_id, fertilizer_id)
+);
+
+CREATE TABLE agriculture.farm_economic_eval (
+    eval_id uuid DEFAULT gen_random_uuid() NOT NULL,
+    farm_id uuid,
+    is_naive_planter boolean DEFAULT false,
+    fertilizer_use_times_per_year integer DEFAULT 0,
+    fertilizer_cost numeric DEFAULT 0,
+    chem_bio_use_times_per_year integer DEFAULT 0,
+    chem_bio_cost numeric DEFAULT 0,
+    weeding_times_per_year integer DEFAULT 0,
+    weeding_by_self boolean DEFAULT false,
+    weeding_labor_cost numeric DEFAULT 0,
+    pruning_times_per_year integer DEFAULT 0,
+    pruning_by_self boolean DEFAULT false,
+    pruning_labor_cost numeric DEFAULT 0,
+    harvest_times_per_month integer DEFAULT 0,
+    harvest_by_self boolean DEFAULT false,
+    harvest_labor_cost numeric DEFAULT 0,
+    harvest_volume_kg_per_time numeric DEFAULT 0,
+    cocoa_price numeric DEFAULT 0,
+    electricity_cost numeric DEFAULT 0,
+    fuel_cost numeric DEFAULT 0,
+    other_expenses_cost numeric DEFAULT 0,
+    created_at timestamp without time zone DEFAULT now() NOT NULL,
+    updated_at timestamp without time zone DEFAULT now() NOT NULL,
+    CONSTRAINT pk_farm_economic_eval PRIMARY KEY (eval_id)
+);
+
+CREATE TABLE agriculture.farm_initial_cost (
+    farm_initial_cost_id uuid DEFAULT gen_random_uuid() NOT NULL,
+    farm_id uuid NOT NULL,
+    plant_cost_per_tree numeric DEFAULT 0,
+    hole_filler_material_id uuid,
+    hole_filler_amount_g numeric DEFAULT 0,
+    hole_filler_cost numeric DEFAULT 0,
+    prep_area_by_self boolean DEFAULT false,
+    prep_area_labor_cost numeric DEFAULT 0,
+    dig_hole_by_self boolean DEFAULT false,
+    dig_hole_labor_cost numeric DEFAULT 0,
+    planting_by_self boolean DEFAULT false,
+    planting_labor_cost numeric DEFAULT 0,
+    watering_system_cost numeric DEFAULT 0,
+    created_at timestamp without time zone DEFAULT now() NOT NULL,
+    updated_at timestamp without time zone DEFAULT now() NOT NULL,
+    CONSTRAINT pk_farm_initial_cost PRIMARY KEY (farm_initial_cost_id)
+);
+
+CREATE TABLE agriculture.farm_pest_disease_record (
+    pest_disease_record_id uuid DEFAULT gen_random_uuid() NOT NULL,
+    farm_id uuid NOT NULL,
+    plot_id uuid,
+    pest_disease_id uuid NOT NULL,
+    management_method character varying,
+    is_quality_damage boolean DEFAULT false,
+    created_at timestamp without time zone DEFAULT now() NOT NULL,
+    updated_at timestamp without time zone DEFAULT now() NOT NULL,
+    CONSTRAINT pk_farm_pest_disease_record PRIMARY KEY (pest_disease_record_id)
+);
+
+CREATE TABLE agriculture.plot_breed (
+    plot_breed_id uuid DEFAULT gen_random_uuid() NOT NULL,
+    plot_id uuid NOT NULL,
+    breed_id uuid NOT NULL,
+    tree_count integer,
+    is_primary_breed boolean DEFAULT false,
+    CONSTRAINT pk_plot_breed PRIMARY KEY (plot_breed_id)
+);
+
+CREATE TABLE processing.drying_batch (
+    batch_id uuid NOT NULL,
+    drying_facility_type_id uuid NOT NULL,
+    has_air_flow boolean DEFAULT false,
+    fan_count integer DEFAULT 0,
+    fan_power numeric(8,2) DEFAULT 0,
+    notes character varying,
+    started_at timestamp without time zone,
+    ends_at timestamp without time zone,
+    CONSTRAINT pk_drying_batch PRIMARY KEY (batch_id)
+);
+
+CREATE TABLE processing.fermentation_batch (
+    batch_id uuid NOT NULL,
+    air_exposure_type_id uuid NOT NULL,
+    tank_material_id uuid NOT NULL,
+    tank_volume_liter numeric,
+    notes character varying,
+    started_at timestamp without time zone NOT NULL,
+    ends_at timestamp without time zone NOT NULL,
+    CONSTRAINT pk_fermentation_batch PRIMARY KEY (batch_id)
+);
+
+CREATE TABLE processing.processing_record (
+    processing_record_id uuid DEFAULT gen_random_uuid() NOT NULL,
+    batch_id uuid,
+    processing_activity_type_id uuid,
+    temp_outside numeric,
+    temp_inside numeric,
+    humi numeric,
+    weather_condition_id uuid,
+    bean_color_outside character varying,
+    bean_color_inside character varying,
+    smell character varying,
+    recorded_at timestamp without time zone,
+    CONSTRAINT pk_processing_record PRIMARY KEY (processing_record_id)
+);

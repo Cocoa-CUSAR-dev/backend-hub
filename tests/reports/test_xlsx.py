@@ -111,3 +111,53 @@ def test_writer_keeps_sheet_order_and_headers() -> None:
     assert list(harvest[0]) == xlsx.HARVEST_HEADERS
     assert harvest[1][2] == "A"
     assert list(next(wb["Farm Registry"].iter_rows(values_only=True))) == xlsx.FARM_HEADERS
+
+
+@pytest.mark.parametrize(
+    ("kind", "text", "cell"),
+    [
+        ("INT", "12", 12),
+        ("FLOAT", "12.50", 12.5),
+        ("FLOAT", "nan", "nan"),
+        ("INT", "1234567890123456789", "1234567890123456789"),  # Excel would round it
+        ("INT", "สิบ", "สิบ"),
+        ("VARCHAR", "0812345678", "0812345678"),  # a phone keeps its 0
+        ("DATE", "2026-09-27", date(2026, 9, 27)),
+        ("DATE", "0026-09-27", "0026-09-27"),  # before Excel's first year
+        ("DATETIME", "2026-09-27T08:30", datetime(2026, 9, 27, 8, 30)),
+        ("DATETIME", "2026-09-27T08:30:00Z", "2026-09-27T08:30:00Z"),
+        ("BOOLEAN", "true", "Y"),
+        ("VARCHAR", "", None),
+        ("VARCHAR", None, None),
+    ],
+)
+def test_answer_cell(kind: str, text: str | None, cell: object) -> None:
+    assert xlsx.answer_cell(kind, text) == cell
+
+
+def test_a_control_character_does_not_break_the_file() -> None:
+    writer = xlsx.Writer()
+    writer.sheet("Answers", ["q\x0b"])
+    writer.rows([["a\x00b\nc"]])
+    rows = list(load_workbook(io.BytesIO(writer.finish())).active.iter_rows(values_only=True))
+    assert rows == [("q",), ("ab\nc",)]
+
+
+def test_each_sheet_is_ready_to_read() -> None:
+    writer = xlsx.Writer()
+    writer.sheet("One", ["Farm ID", "Farm", "=x"])
+    writer.rows([["1", "a", 2], ["2", "b", 3]])
+    writer.sheet("Two", ["Recorded"])
+    book = load_workbook(io.BytesIO(writer.finish()))
+
+    one, two = book["One"], book["Two"]
+    assert [c.font.b for c in one[1]] == [True] * 3
+    assert not one["A2"].font.b
+    assert one["C1"].data_type == "s"  # a question starting with "=" is no formula
+    assert (one.freeze_panes, two.freeze_panes) == ("A2", "A2")
+    assert (one.auto_filter.ref, two.auto_filter.ref) == ("A1:C3", "A1:A1")
+    assert one.column_dimensions["B"].width > one.column_dimensions["A"].width
+
+
+def test_a_long_question_does_not_make_an_endless_column() -> None:
+    assert xlsx.column_width("ก" * 300) == 40
