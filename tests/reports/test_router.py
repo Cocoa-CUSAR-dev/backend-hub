@@ -1,6 +1,7 @@
 """/api/v1/reports/raw-data: the file comes back as a download, and the
 sheets reach the service as asked. The service is faked."""
 
+from datetime import date
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
@@ -54,3 +55,33 @@ async def test_bad_sheet_is_422(client: AsyncClient, fake: AsyncMock) -> None:
     r = await client.get("/api/v1/reports/raw-data", params={"sheets": "NOPE"}, headers=_auth())
 
     assert r.status_code == 422
+
+
+async def test_passes_the_options(client: AsyncClient, fake: AsyncMock) -> None:
+    params = {"from": "2031-06-01", "to": "2031-06-30", "contacts": "false", "ids": "true"}
+    await client.get("/api/v1/reports/raw-data", params=params, headers=_auth())
+
+    assert fake.await_args.args[3] == service.Options(
+        first=date(2031, 6, 1), last=date(2031, 6, 30), contacts=False, ids=True
+    )
+
+
+async def test_no_options_is_the_file_as_it_always_was(
+    client: AsyncClient, fake: AsyncMock
+) -> None:
+    await client.get("/api/v1/reports/raw-data", headers=_auth())
+    assert fake.await_args.args[3] == service.DEFAULTS
+
+
+async def test_form_answers_come_back_as_a_download(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mock = AsyncMock(return_value=service.Export(content=b"PK", filename="form_answers_x.xlsx"))
+    monkeypatch.setattr(service, "form_answers_xlsx", mock)
+    form_id = uuid4()
+
+    r = await client.get(f"/api/v1/reports/forms/{form_id}/answers", headers=_auth())
+
+    assert (r.status_code, r.content) == (200, b"PK")
+    assert r.headers["content-disposition"] == "attachment; filename=form_answers_x.xlsx"
+    assert mock.await_args.args[2] == form_id
