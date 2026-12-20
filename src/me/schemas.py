@@ -8,11 +8,21 @@ from decimal import Decimal
 from typing import Any, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from src import clock
 from src.auth.schemas import TokenPairOut
 
 SelfServiceRole = Literal["farmer", "hub_collector", "processor", "researcher"]
+
+
+def _not_in_future(value: date | None) -> date | None:
+    """A birth date or a start-of-farming date is a day that has happened.
+    "Today" is the user's Bangkok day (src/clock.py), so a request sent just
+    after midnight in Thailand is not turned away."""
+    if value is not None and value > clock.bangkok_today():
+        raise ValueError("date must not be in the future")
+    return value
 
 
 class _Profile(BaseModel):
@@ -48,6 +58,8 @@ class FarmerProfile(_Contact):
     agri_worker_count: int | None = Field(default=None, ge=0)
     agri_experience: date | None = None
 
+    _no_future_dates = field_validator("birth_date", "agri_experience")(_not_in_future)
+
 
 class FarmerProfileCreate(FarmerProfile):
     first_name: str
@@ -62,6 +74,8 @@ class ProcessorProfile(_Contact):
     birth_date: date | None = None
     address_detail: str | None = None
 
+    _no_future_dates = field_validator("birth_date")(_not_in_future)
+
 
 class ProcessorProfileCreate(ProcessorProfile):
     first_name: str
@@ -70,6 +84,8 @@ class ProcessorProfileCreate(ProcessorProfile):
 
 class HubCollectorProfile(_Contact):
     birthdate: date | None = None  # the column really is "birthdate" here
+
+    _no_future_dates = field_validator("birthdate")(_not_in_future)
 
 
 class HubCollectorProfileCreate(HubCollectorProfile):

@@ -28,13 +28,19 @@ GisPoints = Annotated[list[GisPoint], BeforeValidator(lambda value: [] if value 
 
 def found_date(value: str) -> date:
     """YYYY-MM-DD; blank means today (the farmer's day, Bangkok). Go silently
-    stored year 1 for a malformed date; this refuses it instead."""
+    stored year 1 for a malformed date; this refuses it instead. A place is
+    founded (or a plot planted) on a day that has happened, so a day after
+    today is refused too."""
+    today = clock.bangkok_today()
     if not value.strip():
-        return clock.bangkok_today()
+        return today
     try:
-        return date.fromisoformat(value.strip())
+        found = date.fromisoformat(value.strip())
     except ValueError:
         raise Invalid(fields={"found_date": "Use YYYY-MM-DD"}) from None
+    if found > today:
+        raise Invalid(fields={"found_date": "Date must not be in the future"})
+    return found
 
 
 def wkt_point(point: GisPoint) -> str:
