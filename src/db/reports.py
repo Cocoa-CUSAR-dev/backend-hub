@@ -80,6 +80,12 @@ async def farm_export_page(
     return [FarmExportRow(**row._mapping) for row in result]
 
 
+def _bangkok(column: str) -> str:
+    """SQL for a time the database stamped (UTC) as Bangkok wall-clock, which
+    is what the times people typed already are."""
+    return f"({column} AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Bangkok')"
+
+
 @dataclass(frozen=True, slots=True)
 class HarvestExportRow:
     """One graded part of a harvest for the export's harvest sheet (RPT-01).
@@ -97,6 +103,7 @@ class HarvestExportRow:
     is_shriveled: bool | None
     cut_test_result: str | None
     harvest_id: UUID | None = None
+    farm_id: UUID | None = None
 
 
 _HARVESTS_AFTER_DATE = (
@@ -110,11 +117,17 @@ _HARVESTS_AFTER_NULL_DATE = (
 
 
 async def harvest_export_page(
-    session: AsyncSession, *, limit: int, after: HarvestExportRow | None = None
+    session: AsyncSession,
+    *,
+    limit: int,
+    after: HarvestExportRow | None = None,
+    start: datetime | None = None,
+    end: datetime | None = None,
 ) -> list[HarvestExportRow]:
     """One row per harvest and grade, newest harvest first. harvest_id and then
     the grade break ties, so a page never repeats or skips a row; the page
-    after `after`, the first page when None."""
+    after `after`, the first page when None. `start` and `end` (not included)
+    keep one period; a harvest with no date counts as the day it was saved."""
     where = ""
     params: dict[str, object] = {}
     if after is not None:
@@ -122,12 +135,20 @@ async def harvest_export_page(
         params = {"after_id": after.harvest_id, "after_grade": after.grade_code}
         if after.harvest_date is not None:
             params["after_date"] = after.harvest_date
+    harvested = f"COALESCE(h.harvest_date, {_bangkok('h.created_at')})"
+    if start is not None:
+        where += f"{' AND' if where else 'WHERE'} {harvested} >= :start"
+        params["start"] = start
+    if end is not None:
+        where += f"{' AND' if where else 'WHERE'} {harvested} < :end"
+        params["end"] = end
     result = await session.execute(
         text(
             """
             SELECT h.harvest_date, f.farm_name, g.grade_code, g.quantity_kg,
                    g.weight_gram_per_pod, g.is_clean, g.is_appropriate_size,
-                   g.is_sprout, g.is_dry, g.is_shriveled, g.cut_test_result, h.harvest_id
+                   g.is_sprout, g.is_dry, g.is_shriveled, g.cut_test_result, h.harvest_id,
+                   h.farm_id
             FROM collection.harvest h
             JOIN collection.harvest_grade_detail g ON g.harvest_id = h.harvest_id
             JOIN agriculture.farm f ON f.farm_id = h.farm_id
@@ -141,6 +162,321 @@ async def harvest_export_page(
         {"limit": limit, **params},
     )
     return [HarvestExportRow(**row._mapping) for row in result]
+
+
+@dataclass(frozen=True, slots=True)
+class ExportTable:
+    """One data sheet of the export: its columns (heading -> SQL), the joins
+    that turn ids into names, and what orders it. `key` is unique per row."""
+
+    columns: dict[str, str]
+    source: str
+    key: str
+    # When the row happened, as Bangkok wall-clock. Never NULL, or a date range
+    # would drop the row without saying so.
+    at: str
+    # False for what a farm has rather than what happened there (plots,
+    # breeds): those ignore the date range.
+    dated: bool = True
+
+
+_FARM = {"Farm ID": "f.farm_id", "Farm": "f.farm_name"}
+_ACTIVITY_JOINS = """
+    JOIN agriculture.farm_activity a ON a.farm_activity_id = x.farm_activity_id
+    JOIN agriculture.farm f ON f.farm_id = a.farm_id
+    LEFT JOIN agriculture.plot p ON p.plot_id = a.plot_id
+    LEFT JOIN ref.farm_activity_type_constant t
+        ON t.farm_activity_type_id = a.farm_activity_type_id
+"""
+_ACTIVITY = {
+    "Recorded": _bangkok("a.created_at"),
+    **_FARM,
+    "Plot": "p.plot_name",
+    "Activity ID": "a.farm_activity_id",
+    "Activity": "t.farm_activity_type_name",
+}
+_BATCH = {
+    "Batch ID": "b.batch_id",
+    "Station": "s.processing_station_name",
+}
+_BATCH_JOINS = """
+    JOIN processing.batch b ON b.batch_id = x.batch_id
+    LEFT JOIN processing.processing_station s
+        ON s.processing_station_id = b.processing_station_id
+"""
+
+EXPORT_TABLES: dict[str, ExportTable] = {
+    "PLOT": ExportTable(
+        columns={
+            **_FARM,
+            "Plot ID": "x.plot_id",
+            "Plot": "x.plot_name",
+            "Found Date": "x.found_date",
+            "Area": "x.total_area",
+            "Cocoa Area": "x.cocoa_planted_area",
+            "Land Ownership": "x.land_ownership",
+            "Uses Chemicals": "x.has_chemical_use",
+            "Land Type": "lt.land_type_name",
+            "Soil Type": "st.soil_type_name",
+            "Water Source": "ws.water_source_name",
+            "Watering System": "wy.watering_system_name",
+        },
+        source="""
+            agriculture.plot x
+            JOIN agriculture.farm f ON f.farm_id = x.farm_id
+            LEFT JOIN ref.land_type_constant lt ON lt.land_type_id = x.land_type_id
+            LEFT JOIN ref.soil_type_constant st ON st.soil_type_id = x.soil_type_id
+            LEFT JOIN ref.water_source_constant ws ON ws.water_source_id = x.water_source_id
+            LEFT JOIN ref.watering_system_constant wy
+                ON wy.watering_system_id = x.watering_system_id
+        """,
+        key="x.plot_id",
+        at=_bangkok("x.created_at"),
+        dated=False,
+    ),
+    "PLOT_BREED": ExportTable(
+        columns={
+            **_FARM,
+            "Plot ID": "p.plot_id",
+            "Plot": "p.plot_name",
+            "Breed": "br.breed_name",
+            "Trees": "x.tree_count",
+            "Main Breed": "x.is_primary_breed",
+        },
+        source="""
+            agriculture.plot_breed x
+            JOIN agriculture.plot p ON p.plot_id = x.plot_id
+            JOIN agriculture.farm f ON f.farm_id = p.farm_id
+            LEFT JOIN ref.breed_constant br ON br.breed_id = x.breed_id
+        """,
+        key="x.plot_breed_id",
+        at=_bangkok("p.created_at"),
+        dated=False,
+    ),
+    "ACTIVITY": ExportTable(
+        columns={**_ACTIVITY, "Description": "a.description"},
+        source="agriculture.farm_activity x" + _ACTIVITY_JOINS,
+        key="x.farm_activity_id",
+        at=_bangkok("a.created_at"),
+    ),
+    "FERTILIZER": ExportTable(
+        columns={**_ACTIVITY, "Fertilizer": "fz.fertilizer_name", "Organic": "fz.is_organic"},
+        source="agriculture.farm_activity_fertilizer x"
+        + _ACTIVITY_JOINS
+        + "LEFT JOIN ref.fertilizer_constant fz ON fz.fertilizer_id = x.fertilizer_id",
+        key="x.farm_activity_id::text || x.fertilizer_id::text",
+        at=_bangkok("a.created_at"),
+    ),
+    "CHEMICAL": ExportTable(
+        columns={**_ACTIVITY, "Chemical": "c.chem_bio_name", "Amount": "x.amount"},
+        source="agriculture.farm_activity_chemical x"
+        + _ACTIVITY_JOINS
+        + "LEFT JOIN ref.chem_bio_constant c ON c.chem_bio_id = x.chem_bio_id",
+        key="x.farm_activity_id::text || x.chem_bio_id::text",
+        at=_bangkok("a.created_at"),
+    ),
+    "PEST_DISEASE": ExportTable(
+        columns={
+            "Recorded": _bangkok("x.created_at"),
+            **_FARM,
+            "Plot": "p.plot_name",
+            "Pest or Disease": "pd.pest_disease_name",
+            "Type": "pd.type",
+            "Management": "x.management_method",
+            "Damaged Quality": "x.is_quality_damage",
+        },
+        source="""
+            agriculture.farm_pest_disease_record x
+            JOIN agriculture.farm f ON f.farm_id = x.farm_id
+            LEFT JOIN agriculture.plot p ON p.plot_id = x.plot_id
+            LEFT JOIN ref.pest_disease_constant pd ON pd.pest_disease_id = x.pest_disease_id
+        """,
+        key="x.pest_disease_record_id",
+        at=_bangkok("x.created_at"),
+    ),
+    "INITIAL_COST": ExportTable(
+        columns={
+            "Recorded": _bangkok("x.created_at"),
+            **_FARM,
+            "Plant Cost per Tree": "x.plant_cost_per_tree",
+            "Hole Filler": "hf.hole_filler_material_name",
+            "Hole Filler (g)": "x.hole_filler_amount_g",
+            "Hole Filler Cost": "x.hole_filler_cost",
+            "Prepared Area Themselves": "x.prep_area_by_self",
+            "Area Preparation Labor Cost": "x.prep_area_labor_cost",
+            "Dug Holes Themselves": "x.dig_hole_by_self",
+            "Digging Labor Cost": "x.dig_hole_labor_cost",
+            "Planted Themselves": "x.planting_by_self",
+            "Planting Labor Cost": "x.planting_labor_cost",
+            "Watering System Cost": "x.watering_system_cost",
+        },
+        source="""
+            agriculture.farm_initial_cost x
+            JOIN agriculture.farm f ON f.farm_id = x.farm_id
+            LEFT JOIN ref.hole_filler_material_constant hf
+                ON hf.hole_filler_material_id = x.hole_filler_material_id
+        """,
+        key="x.farm_initial_cost_id",
+        at=_bangkok("x.created_at"),
+    ),
+    "YEARLY_COST": ExportTable(
+        columns={
+            "Recorded": _bangkok("x.created_at"),
+            **_FARM,
+            "New to Planting": "x.is_naive_planter",
+            "Fertilizer Times/Year": "x.fertilizer_use_times_per_year",
+            "Fertilizer Cost": "x.fertilizer_cost",
+            "Chemical Times/Year": "x.chem_bio_use_times_per_year",
+            "Chemical Cost": "x.chem_bio_cost",
+            "Weeding Times/Year": "x.weeding_times_per_year",
+            "Weeded Themselves": "x.weeding_by_self",
+            "Weeding Labor Cost": "x.weeding_labor_cost",
+            "Pruning Times/Year": "x.pruning_times_per_year",
+            "Pruned Themselves": "x.pruning_by_self",
+            "Pruning Labor Cost": "x.pruning_labor_cost",
+            "Harvest Times/Month": "x.harvest_times_per_month",
+            "Harvested Themselves": "x.harvest_by_self",
+            "Harvest Labor Cost": "x.harvest_labor_cost",
+            "Harvest Kg/Time": "x.harvest_volume_kg_per_time",
+            "Cocoa Price": "x.cocoa_price",
+            "Electricity Cost": "x.electricity_cost",
+            "Fuel Cost": "x.fuel_cost",
+            "Other Costs": "x.other_expenses_cost",
+        },
+        # LEFT JOIN: this table's farm_id may be empty.
+        source="""
+            agriculture.farm_economic_eval x
+            LEFT JOIN agriculture.farm f ON f.farm_id = x.farm_id
+        """,
+        key="x.eval_id",
+        at=_bangkok("x.created_at"),
+    ),
+    "BATCH": ExportTable(
+        columns={
+            "Recorded": _bangkok("b.created_at"),
+            **_BATCH,
+            "Origin": "b.origin",
+            "Kg": "b.quantity_kg",
+            "Notes": "b.notes",
+        },
+        source="processing.batch x" + _BATCH_JOINS,
+        key="x.batch_id",
+        at=_bangkok("b.created_at"),
+    ),
+    "FERMENTATION": ExportTable(
+        columns={
+            **_BATCH,
+            "Started": "x.started_at",
+            "Ended": "x.ends_at",
+            "Air Exposure": "ae.air_exposure_type_name",
+            "Tank Material": "tm.tank_material_name",
+            "Tank Liters": "x.tank_volume_liter",
+            "Notes": "x.notes",
+        },
+        source="processing.fermentation_batch x"
+        + _BATCH_JOINS
+        + """
+            LEFT JOIN ref.air_exposure_type_constant ae
+                ON ae.air_exposure_type_id = x.air_exposure_type_id
+            LEFT JOIN ref.tank_material_constant tm ON tm.tank_material_id = x.tank_material_id
+        """,
+        key="x.batch_id",
+        at="x.started_at",
+    ),
+    "DRYING": ExportTable(
+        columns={
+            **_BATCH,
+            "Started": "x.started_at",
+            "Ended": "x.ends_at",
+            "Facility": "df.drying_facility_type_name",
+            "Air Flow": "x.has_air_flow",
+            "Fans": "x.fan_count",
+            "Fan Power": "x.fan_power",
+            "Notes": "x.notes",
+        },
+        source="processing.drying_batch x"
+        + _BATCH_JOINS
+        + """
+            LEFT JOIN ref.drying_facility_constant df
+                ON df.drying_facility_type_id = x.drying_facility_type_id
+        """,
+        key="x.batch_id",
+        at=f"COALESCE(x.started_at, {_bangkok('b.created_at')})",
+    ),
+    "PROCESSING_RECORD": ExportTable(
+        columns={
+            "Recorded": "x.recorded_at",
+            **_BATCH,
+            "Activity": "pa.processing_activity_type_name",
+            "Temp Outside": "x.temp_outside",
+            "Temp Inside": "x.temp_inside",
+            "Humidity": "x.humi",
+            "Weather": "wc.weather_condition_name",
+            "Bean Color Outside": "x.bean_color_outside",
+            "Bean Color Inside": "x.bean_color_inside",
+            "Smell": "x.smell",
+        },
+        # LEFT JOIN: this table's batch_id may be empty.
+        source="processing.processing_record x"
+        + _BATCH_JOINS.replace("JOIN processing.batch", "LEFT JOIN processing.batch")
+        + """
+            LEFT JOIN ref.processing_activity_type_constant pa
+                ON pa.processing_activity_type_id = x.processing_activity_type_id
+            LEFT JOIN ref.weather_condition_constant wc
+                ON wc.weather_condition_id = x.weather_condition_id
+        """,
+        key="x.processing_record_id",
+        at=f"COALESCE(x.recorded_at, {_bangkok('b.created_at')}, TIMESTAMP '1900-01-01')",
+    ),
+}
+
+
+@dataclass(frozen=True, slots=True)
+class ExportRow:
+    values: list[Any]
+    at: datetime
+    key: str
+
+
+async def table_export_page(
+    session: AsyncSession,
+    table: str,
+    *,
+    limit: int,
+    after: ExportRow | None = None,
+    start: datetime | None = None,
+    end: datetime | None = None,
+) -> list[ExportRow]:
+    """A page of one EXPORT_TABLES sheet, newest first, from `start` up to
+    (not including) `end`; the page after `after`, the first when None."""
+    spec = EXPORT_TABLES[table]
+    columns = ", ".join(f"{sql} AS c{i}" for i, sql in enumerate(spec.columns.values()))
+    where = ["TRUE"]
+    params: dict[str, object] = {"limit": limit}
+    if spec.dated and start is not None:
+        where.append("row_at >= :start")
+        params["start"] = start
+    if spec.dated and end is not None:
+        where.append("row_at < :end")
+        params["end"] = end
+    if after is not None:
+        where.append("(row_at, row_key) < (:after_at, :after_key)")
+        params |= {"after_at": after.at, "after_key": after.key}
+    result = await session.execute(
+        text(
+            f"""
+            SELECT * FROM (
+                SELECT {columns}, {spec.at} AS row_at, ({spec.key})::text AS row_key
+                FROM {spec.source}
+            ) rows
+            WHERE {" AND ".join(where)}
+            ORDER BY row_at DESC, row_key DESC
+            LIMIT :limit
+            """
+        ),
+        params,
+    )
+    return [ExportRow(values=list(row[:-2]), at=row[-2], key=row[-1]) for row in result]
 
 
 # ---- analytics (ANL-01..06) ---------------------------------------------------------
