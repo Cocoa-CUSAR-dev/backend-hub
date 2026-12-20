@@ -41,6 +41,16 @@ def test_found_date(monkeypatch: pytest.MonkeyPatch) -> None:
     assert caught.value.fields == {"found_date": "Use YYYY-MM-DD"}
 
 
+def test_found_date_refuses_a_day_after_today(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(clock, "bangkok_today", lambda: date(2026, 10, 23))
+
+    assert registration.found_date("2026-10-23") == date(2026, 10, 23)
+    for later in ("2026-10-24", "2027-01-01", "2569-01-01"):
+        with pytest.raises(Invalid) as caught:
+            registration.found_date(later)
+        assert caught.value.fields == {"found_date": "Date must not be in the future"}
+
+
 @pytest.mark.parametrize(
     ("page", "page_size", "expected"),
     [
